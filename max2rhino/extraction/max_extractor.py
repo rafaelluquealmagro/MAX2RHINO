@@ -121,17 +121,32 @@ def _safe_getattr(obj: Any, name: str, default: Any = None) -> Any:
         return default
 
 
+def get_node_instances(rt: Any, node: Any, byref_fn: Any) -> List[Any]:
+    """Return all instance nodes sharing `node`'s base object via 3ds Max's 2-arg by-ref API.
+
+    MAXScript signature: `<DWORD>InstanceMgr.GetInstances <node>source <&node array>instances`.
+    In `pymxs` (3ds Max 2021-2027), `&` output parameters require `pymxs.byref(None)`,
+    and the call returns `(count, instances)`.
+    """
+    result = rt.InstanceMgr.GetInstances(node, byref_fn(None))
+    if isinstance(result, tuple) and len(result) == 2:
+        _count, instances = result
+        return list(instances) if instances is not None else []
+    return list(result) if result is not None else []
+
+
 class MaxSceneExtractor(SceneExtractor):
     """Extract live 3ds Max 2027 scene state via `pymxs` into SceneData IR."""
 
     def __init__(self) -> None:
         try:
-            from pymxs import runtime as rt  # type: ignore[import-not-found]
+            import pymxs  # type: ignore[import-not-found]
         except ImportError as exc:
             raise RuntimeError(
                 "MaxSceneExtractor requires 3ds Max 2027 (`pymxs` module not available in this Python environment)."
             ) from exc
-        self.rt = rt
+        self.rt = pymxs.runtime
+        self._byref = pymxs.byref
         self._materials: Dict[str, MaterialData] = {}
         self._mat_handle_to_id: Dict[int, str] = {}
         self._layers: Dict[str, LayerData] = {}
@@ -358,8 +373,8 @@ class MaxSceneExtractor(SceneExtractor):
         base_handle = int(rt.getHandleByAnim(base_obj)) if base_obj is not None else handle
         is_instanced = False
         if options.preserve_instances and base_obj is not None:
-            instances = rt.InstanceMgr.GetInstances(node)
-            if instances is not None and len(instances) > 1:
+            instances = get_node_instances(rt, node, self._byref)
+            if len(instances) > 1:
                 is_instanced = True
 
         if is_instanced and base_handle in self._baseobj_to_idef:

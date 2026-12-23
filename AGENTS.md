@@ -26,6 +26,7 @@
 7. **3ds Max 2027 safety**:
    - Target Python 3.13 + `pymxs` + `PySide6`. Do NOT use deprecated `MaxPlus`.
    - Do NOT call `pymxs`/MAXScript from `QThread` worker threads (known 3ds Max 2027 `DirtyNotificationEventMonitor` crash/race).
+   - Wrap MAXScript `&` output parameters with `pymxs.byref(None)` (e.g., `count, instances = rt.InstanceMgr.GetInstances(node, pymxs.byref(None))`).
 8. **`rhino3dm` 9.x verified invariants**:
    - Use `File3dm.Materials.AddMaterial(mat)` (returns `int`).
    - Use `File3dm.AllGroups.AddGroup()` (returns `int`), then set `.Name`.
