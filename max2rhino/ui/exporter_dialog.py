@@ -1,14 +1,12 @@
-"""Simple, uncluttered 3ds Max 2027 dialog for exporting scenes to editable Rhino `.3dm`.
+"""Modern, uncluttered 3ds Max 2027 dialog for exporting scenes to editable Rhino `.3dm`.
 
 Design:
-- Default view shows only what everyday users need:
-  1. Destination `.3dm` file picker
-  2. Full scene vs. selection scope
-  3. Primary **Export to Rhino** button
-  4. Compact status label
-- All fine-grained options (dual `.3dm`, `.vrmat`, polygons, instances, lights, cameras,
-  proxies, `.vrscene`, units, read-only preview, and dev hot-reload) live behind a
-  collapsed-by-default **Opciones avanzadas** section using progressive disclosure.
+- Dark-theme-native stylesheet scoped strictly to `#Max2RhinoDialog` so it matches
+  3ds Max 2027 seamlessly without affecting any host widgets.
+- Minimal default view: destination `.3dm`, full scene vs. selection, prominent
+  **Export to Rhino** action, and a sleek real-time progress bar with live phase text.
+- Fine-grained settings, read-only preview, and dev hot-reload live behind a
+  collapsed-by-default **Opciones avanzadas** section.
 - All `pymxs` / export calls execute on the main Qt thread to avoid the known
   3ds Max 2027 `DirtyNotificationEventMonitor` worker-thread RuntimeError.
 - Never modifies the active 3ds Max scene.
@@ -19,12 +17,199 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from max2rhino import __version__
 from max2rhino.core.schema import ExportOptions, ExportReport
 from max2rhino.pipeline import ExportPipeline
 from max2rhino.textures.manager import detect_udim_pattern
 from max2rhino.validation.reporter import render_markdown_report
 
 from .qt_compat import QtCore, QtGui, QtWidgets
+
+# Scoped exclusively to #Max2RhinoDialog so host 3ds Max widgets remain untouched.
+_DIALOG_STYLESHEET = """
+QDialog#Max2RhinoDialog {
+    background-color: #20242a;
+    color: #e6ebf2;
+    font-family: "Segoe UI", "Inter", sans-serif;
+    font-size: 12px;
+}
+QLabel {
+    color: #d8dee9;
+    background: transparent;
+}
+QLabel#BrandTitle {
+    color: #ffffff;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+QLabel#VersionBadge {
+    background-color: #163a45;
+    color: #56d4e6;
+    border: 1px solid #246474;
+    border-radius: 9px;
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 600;
+}
+QLabel#BrandSubtitle {
+    color: #96a2b3;
+    font-size: 11px;
+}
+QLabel#FieldLabel {
+    color: #aeb8c6;
+    font-weight: 600;
+    font-size: 11px;
+}
+QLabel#StatusLabel {
+    color: #b7c2d0;
+    font-size: 11px;
+}
+QLabel#StatusLabel[state="ok"] {
+    color: #5fd69b;
+}
+QLabel#StatusLabel[state="warn"] {
+    color: #f3c15f;
+}
+QLabel#StatusLabel[state="error"] {
+    color: #ff7b7b;
+}
+QFrame#MainCard, QFrame#AdvancedCard {
+    background-color: #292e36;
+    border: 1px solid #383f4b;
+    border-radius: 10px;
+}
+QLineEdit {
+    background-color: #1a1d22;
+    color: #edf2f7;
+    border: 1px solid #3c4452;
+    border-radius: 6px;
+    padding: 7px 10px;
+    selection-background-color: #1f8fb0;
+}
+QLineEdit:focus {
+    border: 1px solid #38bdd4;
+}
+QComboBox {
+    background-color: #1a1d22;
+    color: #edf2f7;
+    border: 1px solid #3c4452;
+    border-radius: 6px;
+    padding: 5px 8px;
+}
+QComboBox:hover {
+    border-color: #546074;
+}
+QComboBox QAbstractItemView {
+    background-color: #1e2228;
+    color: #edf2f7;
+    border: 1px solid #3c4452;
+    selection-background-color: #1f8fb0;
+}
+QRadioButton, QCheckBox {
+    color: #d8dee9;
+    spacing: 7px;
+    background: transparent;
+}
+QRadioButton::indicator, QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+}
+QRadioButton::indicator {
+    border-radius: 8px;
+    border: 1.5px solid #5c677a;
+    background-color: #1a1d22;
+}
+QRadioButton::indicator:checked {
+    border: 4px solid #29b6cf;
+    background-color: #ffffff;
+}
+QCheckBox::indicator {
+    border-radius: 4px;
+    border: 1.5px solid #5c677a;
+    background-color: #1a1d22;
+}
+QCheckBox::indicator:checked {
+    border-color: #29b6cf;
+    background-color: #29b6cf;
+}
+QPushButton {
+    background-color: #343b46;
+    color: #e6ebf2;
+    border: 1px solid #47505f;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 500;
+}
+QPushButton:hover {
+    background-color: #3f4855;
+    border-color: #5d687b;
+}
+QPushButton:pressed {
+    background-color: #2a3039;
+}
+QPushButton:disabled {
+    background-color: #262b33;
+    color: #6b7482;
+    border-color: #333944;
+}
+QPushButton#PrimaryExportButton {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d7ed8, stop:1 #16a8be);
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    padding: 10px 18px;
+    letter-spacing: 0.2px;
+}
+QPushButton#PrimaryExportButton:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #288be6, stop:1 #1cb9d1);
+}
+QPushButton#PrimaryExportButton:pressed {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #176bb8, stop:1 #128ea1);
+}
+QPushButton#PrimaryExportButton:disabled {
+    background-color: #2e3844;
+    color: #7c8999;
+}
+QPushButton#SectionToggle {
+    background: transparent;
+    border: none;
+    color: #aeb9c9;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: left;
+    padding: 3px 2px;
+}
+QPushButton#SectionToggle:hover {
+    color: #ffffff;
+}
+QProgressBar#ExportProgressBar {
+    background-color: #16191e;
+    border: 1px solid #343c48;
+    border-radius: 7px;
+    color: #f4f7fb;
+    font-size: 11px;
+    font-weight: 600;
+    text-align: center;
+    min-height: 20px;
+    max-height: 20px;
+}
+QProgressBar#ExportProgressBar::chunk {
+    border-radius: 6px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d7ed8, stop:1 #22c1d6);
+}
+QPlainTextEdit#LogView {
+    background-color: #16191e;
+    color: #cfd8e3;
+    border: 1px solid #343c48;
+    border-radius: 8px;
+    padding: 8px;
+    font-family: "Consolas", "Cascadia Mono", "DejaVu Sans Mono", monospace;
+    font-size: 11px;
+}
+"""
 
 
 def _get_max_main_window() -> Optional[QtWidgets.QWidget]:
@@ -44,8 +229,10 @@ class Max2RhinoDialog(QtWidgets.QDialog):
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent or _get_max_main_window())
+        self.setObjectName("Max2RhinoDialog")
         self.setWindowTitle("Max2Rhino — Export to Rhino")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(470)
+        self.setStyleSheet(_DIALOG_STYLESHEET)
         self._last_output_dir: Optional[str] = None
         self._last_report_md_path: Optional[str] = None
         self._build_ui()
@@ -54,31 +241,56 @@ class Max2RhinoDialog(QtWidgets.QDialog):
 
     def _build_ui(self) -> None:
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setSpacing(10)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(12)
+        layout.setContentsMargins(16, 16, 16, 14)
 
-        # Short single-line intro
-        header = QtWidgets.QLabel(
-            "Exporta a <b>.3dm editable</b> + carpeta <b>Textures/</b> (no modifica el .max)."
-        )
-        header.setWordWrap(True)
-        layout.addWidget(header)
+        # Header banner
+        header_row = QtWidgets.QHBoxLayout()
+        header_row.setSpacing(8)
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(2)
 
-        # 1. Destination picker
+        brand_row = QtWidgets.QHBoxLayout()
+        brand_row.setSpacing(8)
+        title = QtWidgets.QLabel("Max2Rhino")
+        title.setObjectName("BrandTitle")
+        badge = QtWidgets.QLabel(f"v{__version__}")
+        badge.setObjectName("VersionBadge")
+        brand_row.addWidget(title)
+        brand_row.addWidget(badge)
+        brand_row.addStretch(1)
+
+        subtitle = QtWidgets.QLabel("3ds Max 2027 → Rhino 8 (.3dm editable + Textures/) · no modifica el .max")
+        subtitle.setObjectName("BrandSubtitle")
+        subtitle.setWordWrap(True)
+
+        title_col.addLayout(brand_row)
+        title_col.addWidget(subtitle)
+        header_row.addLayout(title_col, 1)
+        layout.addLayout(header_row)
+
+        # Main compact card (destination + scope)
+        main_card = QtWidgets.QFrame()
+        main_card.setObjectName("MainCard")
+        card_layout = QtWidgets.QVBoxLayout(main_card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(10)
+
+        dest_label = QtWidgets.QLabel("DESTINO")
+        dest_label.setObjectName("FieldLabel")
         dest_row = QtWidgets.QHBoxLayout()
-        dest_label = QtWidgets.QLabel("Destino:")
+        dest_row.setSpacing(8)
         self.path_edit = QtWidgets.QLineEdit()
         self.path_edit.setPlaceholderText(r"<carpeta-destino>\Proyecto.3dm")
         browse_btn = QtWidgets.QPushButton("Examinar...")
         browse_btn.clicked.connect(self._browse_destination)
-        dest_row.addWidget(dest_label)
         dest_row.addWidget(self.path_edit, 1)
         dest_row.addWidget(browse_btn)
-        layout.addLayout(dest_row)
 
-        # 2. Export scope
         scope_row = QtWidgets.QHBoxLayout()
-        scope_label = QtWidgets.QLabel("Exportar:")
+        scope_row.setSpacing(14)
+        scope_label = QtWidgets.QLabel("EXPORTAR:")
+        scope_label.setObjectName("FieldLabel")
         self.radio_full = QtWidgets.QRadioButton("Escena completa")
         self.radio_sel = QtWidgets.QRadioButton("Solo selección")
         self.radio_full.setChecked(True)
@@ -86,37 +298,49 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         scope_row.addWidget(self.radio_full)
         scope_row.addWidget(self.radio_sel)
         scope_row.addStretch(1)
-        layout.addLayout(scope_row)
 
-        # 3. Single prominent primary action
+        card_layout.addWidget(dest_label)
+        card_layout.addLayout(dest_row)
+        card_layout.addLayout(scope_row)
+        layout.addWidget(main_card)
+
+        # Primary CTA button
         self.export_btn = QtWidgets.QPushButton("Export to Rhino")
-        self.export_btn.setMinimumHeight(40)
+        self.export_btn.setObjectName("PrimaryExportButton")
+        self.export_btn.setMinimumHeight(42)
+        cursor_enum = getattr(QtCore.Qt, "CursorShape", QtCore.Qt)
+        self.export_btn.setCursor(QtGui.QCursor(cursor_enum.PointingHandCursor))
         self.export_btn.setDefault(True)
-        self.export_btn.setStyleSheet("font-weight: bold; font-size: 13px;")
         self.export_btn.clicked.connect(self._on_export_clicked)
         layout.addWidget(self.export_btn)
 
-        # Progress bar (shown only while working; main-thread safe, zero QThread)
+        # Live progress section (smooth real-time updates on main thread; zero QThread)
+        progress_col = QtWidgets.QVBoxLayout()
+        progress_col.setSpacing(5)
+
         self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setObjectName("ExportProgressBar")
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("%p%")
         self.progress_bar.setTextVisible(True)
-        self.progress_bar.setVisible(False)
-        layout.addWidget(self.progress_bar)
+        progress_col.addWidget(self.progress_bar)
 
-        # Compact status line
-        self.status_label = QtWidgets.QLabel("Listo.")
+        self.status_label = QtWidgets.QLabel("Listo para exportar.")
+        self.status_label.setObjectName("StatusLabel")
         self.status_label.setWordWrap(True)
-        layout.addWidget(self.status_label)
+        progress_col.addWidget(self.status_label)
+        layout.addLayout(progress_col)
 
-        # Quick-open actions (shown after export finishes)
+        # Post-export quick actions (shown after export / preview)
         self.result_actions = QtWidgets.QWidget()
         result_row = QtWidgets.QHBoxLayout(self.result_actions)
         result_row.setContentsMargins(0, 0, 0, 0)
+        result_row.setSpacing(8)
+
         self.details_toggle_btn = QtWidgets.QPushButton("▸ Ver detalles")
-        self.details_toggle_btn.setFlat(True)
+        self.details_toggle_btn.setObjectName("SectionToggle")
         self.details_toggle_btn.setCheckable(True)
-        self.details_toggle_btn.setStyleSheet("text-align: left; padding: 2px 0;")
         self.details_toggle_btn.toggled.connect(self._on_toggle_details)
 
         self.open_folder_btn = QtWidgets.QPushButton("Abrir carpeta")
@@ -131,8 +355,9 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         self.result_actions.setVisible(False)
         layout.addWidget(self.result_actions)
 
-        # Collapsible details / report viewer (hidden until requested or warning/error)
+        # Collapsible details / report viewer
         self.log_view = QtWidgets.QPlainTextEdit()
+        self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
         self.log_view.setMinimumHeight(160)
         self.log_view.setVisible(False)
@@ -140,9 +365,8 @@ class Max2RhinoDialog(QtWidgets.QDialog):
 
         # Collapsible Advanced Options (collapsed by default)
         self.advanced_toggle_btn = QtWidgets.QPushButton("▸ Opciones avanzadas")
-        self.advanced_toggle_btn.setFlat(True)
+        self.advanced_toggle_btn.setObjectName("SectionToggle")
         self.advanced_toggle_btn.setCheckable(True)
-        self.advanced_toggle_btn.setStyleSheet("text-align: left; padding: 2px 0; color: #555;")
         self.advanced_toggle_btn.toggled.connect(self._on_toggle_advanced)
         layout.addWidget(self.advanced_toggle_btn)
 
@@ -151,22 +375,26 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         layout.addWidget(self.advanced_panel)
 
     def _build_advanced_panel(self) -> QtWidgets.QWidget:
-        panel = QtWidgets.QGroupBox()
+        panel = QtWidgets.QFrame()
+        panel.setObjectName("AdvancedCard")
         panel_layout = QtWidgets.QVBoxLayout(panel)
-        panel_layout.setSpacing(6)
+        panel_layout.setContentsMargins(14, 12, 14, 12)
+        panel_layout.setSpacing(10)
 
         units_row = QtWidgets.QHBoxLayout()
-        units_row.addWidget(QtWidgets.QLabel("Unidades destino:"))
+        units_lbl = QtWidgets.QLabel("UNIDADES:")
+        units_lbl.setObjectName("FieldLabel")
         self.units_combo = QtWidgets.QComboBox()
         self.units_combo.addItem("Mantener unidades de 3ds Max", None)
         for u in ("Millimeters", "Centimeters", "Meters", "Inches", "Feet"):
             self.units_combo.addItem(u, u)
+        units_row.addWidget(units_lbl)
         units_row.addWidget(self.units_combo, 1)
         panel_layout.addLayout(units_row)
 
         grid = QtWidgets.QGridLayout()
         grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(6)
 
         self.chk_dual_scenes = QtWidgets.QCheckBox("Doble escena (.3dm + _VRAY.3dm)")
         self.chk_dual_scenes.setToolTip(
@@ -223,6 +451,7 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         panel_layout.addLayout(grid)
 
         tools_row = QtWidgets.QHBoxLayout()
+        tools_row.setSpacing(8)
         self.preflight_btn = QtWidgets.QPushButton("Vista previa (solo lectura)")
         self.preflight_btn.setToolTip(
             "Analiza la escena sin escribir archivos y muestra conteos, faltantes, procedurales y UDIM."
@@ -239,6 +468,19 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         panel_layout.addLayout(tools_row)
 
         return panel
+
+    def _set_status(self, message: str, state: str = "idle") -> None:
+        self.status_label.setText(message)
+        self.status_label.setProperty("state", state)
+        style = self.status_label.style()
+        if style is not None:
+            style.unpolish(self.status_label)
+            style.polish(self.status_label)
+
+    def _update_progress(self, percent: int, message: str) -> None:
+        self.progress_bar.setValue(max(0, min(100, int(percent))))
+        self._set_status(message, state="idle")
+        QtWidgets.QApplication.processEvents()
 
     def _on_toggle_advanced(self, checked: bool) -> None:
         self.advanced_panel.setVisible(checked)
@@ -356,9 +598,7 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         self.export_btn.setEnabled(not busy)
         self.preflight_btn.setEnabled(not busy)
         self.reload_btn.setEnabled(not busy)
-        self.progress_bar.setVisible(busy)
-        if not busy:
-            self.adjustSize()
+        self.export_btn.setText("Exportando..." if busy else "Export to Rhino")
 
     def _on_reload_clicked(self) -> None:
         import os
@@ -381,14 +621,14 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         self._set_busy(True)
         self.open_folder_btn.setVisible(bool(self._last_output_dir))
         self.open_report_btn.setVisible(bool(self._last_report_md_path))
-        self.progress_bar.setValue(15)
-        self.status_label.setText("Analizando escena (solo lectura)...")
-        QtWidgets.QApplication.processEvents()
+        self._update_progress(5, "Analizando escena (solo lectura)...")
         try:
             from max2rhino.extraction.max_extractor import MaxSceneExtractor
 
-            scene = MaxSceneExtractor().extract(options)
-            self.progress_bar.setValue(85)
+            scene = MaxSceneExtractor().extract(
+                options,
+                progress_callback=lambda pct, msg: self._update_progress(int(pct * 1.8), msg),
+            )
             missing: list[str] = []
             procedural: list[str] = []
             udims: list[str] = []
@@ -420,13 +660,16 @@ class Max2RhinoDialog(QtWidgets.QDialog):
             if udims:
                 lines.extend(["", "## Texturas UDIM"] + [f"- `{u}`" for u in udims])
 
-            self.status_label.setText(
+            self.progress_bar.setValue(100)
+            self._set_status(
                 f"Vista previa: {len(scene.objects)} objeto(s), {len(scene.materials)} material(es), "
-                f"{len(missing)} faltante(s), {len(procedural)} procedural(es), {len(udims)} UDIM."
+                f"{len(missing)} faltante(s), {len(procedural)} procedural(es), {len(udims)} UDIM.",
+                state="warn" if (missing or procedural) else "ok",
             )
             self._show_details("\n".join(lines), expand=True)
         except Exception as exc:
-            self.status_label.setText("Error durante la vista previa.")
+            self.progress_bar.setValue(0)
+            self._set_status("Error durante la vista previa.", state="error")
             self._show_details(f"ERROR:\n{exc}", expand=True)
             QtWidgets.QMessageBox.critical(self, "Max2Rhino — Vista previa", str(exc))
         finally:
@@ -441,15 +684,10 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         options = self._collect_options(dest)
         self._save_settings()
         self._set_busy(True)
-        self.progress_bar.setValue(15)
-        self.status_label.setText("Exportando escena (sin modificar el archivo .max)...")
-        QtWidgets.QApplication.processEvents()
+        self._update_progress(2, "Iniciando exportación...")
         try:
             pipeline = ExportPipeline()
-            self.progress_bar.setValue(45)
-            QtWidgets.QApplication.processEvents()
-            report: ExportReport = pipeline.run(options)
-            self.progress_bar.setValue(95)
+            report: ExportReport = pipeline.run(options, progress_callback=self._update_progress)
             summary = render_markdown_report(report)
 
             out_dir = str(Path(report.output_3dm_path).parent)
@@ -459,26 +697,29 @@ class Max2RhinoDialog(QtWidgets.QDialog):
             self.open_folder_btn.setVisible(Path(out_dir).is_dir())
             self.open_report_btn.setVisible(bool(self._last_report_md_path))
 
-            has_issues = bool(report.missing_textures or report.procedural_maps or not report.success)
+            has_warnings = bool(report.missing_textures or report.procedural_maps)
             if report.success:
                 pair_info = (
                     f" + {Path(report.output_vray_3dm_path).name}"
                     if report.output_vray_3dm_path
                     else ""
                 )
-                self.status_label.setText(
-                    f"Listo: {Path(report.output_3dm_path).name}{pair_info} + Textures/"
+                self.progress_bar.setValue(100)
+                self._set_status(
+                    f"Exportado: {Path(report.output_3dm_path).name}{pair_info} + Textures/"
                     + (
-                        f" (faltantes: {len(report.missing_textures)}, procedurales: {len(report.procedural_maps)})"
-                        if (report.missing_textures or report.procedural_maps)
+                        f" · {len(report.missing_textures)} faltante(s), {len(report.procedural_maps)} procedural(es)"
+                        if has_warnings
                         else ""
-                    )
+                    ),
+                    state="warn" if has_warnings else "ok",
                 )
             else:
-                self.status_label.setText("Exportación con errores. Revise los detalles.")
-            self._show_details(summary, expand=has_issues)
+                self._set_status("Exportación con errores. Revise los detalles.", state="error")
+            self._show_details(summary, expand=(has_warnings or not report.success))
         except Exception as exc:
-            self.status_label.setText("Error durante la exportación.")
+            self.progress_bar.setValue(0)
+            self._set_status("Error durante la exportación.", state="error")
             self._show_details(f"ERROR:\n{exc}", expand=True)
             QtWidgets.QMessageBox.critical(self, "Max2Rhino — Error", str(exc))
         finally:

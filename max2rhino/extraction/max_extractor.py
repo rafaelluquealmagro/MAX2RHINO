@@ -13,7 +13,7 @@ Design notes:
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from max2rhino.core.schema import (
     CameraData,
@@ -155,7 +155,12 @@ class MaxSceneExtractor(SceneExtractor):
         self._baseobj_to_idef: Dict[int, str] = {}
         self._issues: List[ExportIssue] = []
 
-    def extract(self, options: ExportOptions) -> SceneData:
+    def extract(
+        self,
+        options: ExportOptions,
+        *,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> SceneData:
         rt = self.rt
         self._materials.clear()
         self._mat_handle_to_id.clear()
@@ -164,6 +169,10 @@ class MaxSceneExtractor(SceneExtractor):
         self._instance_defs.clear()
         self._baseobj_to_idef.clear()
         self._issues.clear()
+
+        def _report(pct: int, msg: str) -> None:
+            if progress_callback is not None:
+                progress_callback(max(0, min(100, int(pct))), msg)
 
         # Detect source units (read-only)
         raw_unit = str(_safe_getattr(rt.units, "SystemType", "millimeters"))
@@ -195,13 +204,23 @@ class MaxSceneExtractor(SceneExtractor):
             )
 
         # Extract layers
+        _report(5, "Leyendo capas y jerarquías...")
         self._extract_layers()
 
         objects: List[SceneObject] = []
         lights: List[LightData] = []
         cameras: List[CameraData] = []
 
-        for node in raw_nodes:
+        total_nodes = len(raw_nodes)
+        last_pct = 5
+        for idx, node in enumerate(raw_nodes, start=1):
+            if total_nodes > 0:
+                pct = 6 + int((idx / total_nodes) * 44)
+                if pct != last_pct or idx == total_nodes:
+                    last_pct = pct
+                    node_name = str(_safe_getattr(node, "name", f"nodo_{idx}"))
+                    _report(pct, f"Extrayendo {idx}/{total_nodes}: {node_name}")
+
             super_cls = str(rt.superClassOf(node))
             cls_name = str(rt.classOf(node))
 
@@ -223,6 +242,7 @@ class MaxSceneExtractor(SceneExtractor):
                 if cam_data is not None:
                     cameras.append(cam_data)
 
+        _report(50, f"Escena leída: {len(objects)} objeto(s), {len(self._materials)} material(es).")
         return SceneData(
             name=scene_name,
             source_file=source_file,

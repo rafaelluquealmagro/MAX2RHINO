@@ -11,8 +11,9 @@ Default bundle layout (sharing ONE root `Textures/` folder):
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from max2rhino.conversion.rhino_writer import Rhino3dmWriter
 from max2rhino.conversion.vrmat_writer import write_vrmat_library
@@ -23,6 +24,13 @@ from max2rhino.extraction.vrscene_bridge import export_vrscene_companion
 from max2rhino.textures.manager import TextureManager
 from max2rhino.validation.reporter import write_report_files
 from max2rhino.validation.validator import validate_3dm_bundle
+
+ProgressCallback = Callable[[int, str], None]
+
+
+def _emit_progress(callback: Optional[ProgressCallback], percent: int, message: str) -> None:
+    if callback is not None:
+        callback(max(0, min(100, int(percent))), message)
 
 
 def resolve_dual_scene_paths(requested_path: str | Path) -> Tuple[Path, Path, Path]:
@@ -45,7 +53,13 @@ class ExportPipeline:
     def __init__(self, extractor: Optional[SceneExtractor] = None) -> None:
         self.extractor = extractor
 
-    def export_from_scene_data(self, scene: SceneData, options: ExportOptions) -> ExportReport:
+    def export_from_scene_data(
+        self,
+        scene: SceneData,
+        options: ExportOptions,
+        *,
+        progress_callback: Optional[ProgressCallback] = None,
+    ) -> ExportReport:
         """Run texture packaging, dual `.3dm` writing, `.vrmat` sidecar, validation, and reporting."""
         native_3dm, vray_3dm, vrmat_path = resolve_dual_scene_paths(options.output_3dm_path)
         out_dir = native_3dm.parent
@@ -67,17 +81,20 @@ class ExportPipeline:
         )
 
         # 1. Collect & deduplicate ALL textures ONCE into shared root Textures/
+        _emit_progress(progress_callback, 52, "Copiando y deduplicando texturas en Textures/...")
         tex_manager = TextureManager(out_dir, folder_name=options.textures_folder_name)
         tex_manager.collect_for_scene(scene, report)
 
         # 2. Optionally write portable `.vrmat` XML material library referencing relative Textures/
         vrmat_filename: Optional[str] = None
         if options.export_vrmat_sidecar and (options.export_dual_scenes or scene.materials):
+            _emit_progress(progress_callback, 64, "Generando biblioteca V-Ray (.vrmat)...")
             written_vrmat = write_vrmat_library(scene, vrmat_path)
             report.vrmat_path = str(written_vrmat)
             vrmat_filename = written_vrmat.name
 
         # 3. Write native Rhino `.3dm` (`<Name>.3dm`)
+        _emit_progress(progress_callback, 70, f"Escribiendo {native_3dm.name} (materiales nativos)...")
         writer = Rhino3dmWriter()
         written_native = writer.write(
             scene,
@@ -91,6 +108,7 @@ class ExportPipeline:
         )
 
         # 4. Validate native `.3dm`
+        _emit_progress(progress_callback, 80, f"Validando {native_3dm.name}...")
         validation_native = validate_3dm_bundle(
             written_native,
             textures_folder_name=options.textures_folder_name,
@@ -101,6 +119,7 @@ class ExportPipeline:
 
         # 5. Write V-Ray variant (`<Name>_VRAY.3dm`) sharing EXACT SAME root Textures/
         if options.export_dual_scenes:
+            _emit_progress(progress_callback, 85, f"Escribiendo {vray_3dm.name} (variante V-Ray)...")
             written_vray = writer.write(
                 scene,
                 options,
@@ -111,6 +130,7 @@ class ExportPipeline:
                 vrmat_filename=vrmat_filename,
                 record_issues=False,
             )
+            _emit_progress(progress_callback, 92, f"Validando {vray_3dm.name}...")
             validation_vray = validate_3dm_bundle(
                 written_vray,
                 textures_folder_name=options.textures_folder_name,
@@ -139,21 +159,35 @@ class ExportPipeline:
 
         # 6. Write report files alongside native `.3dm`
         if options.write_report_files:
+            _emit_progress(progress_callback, 96, "Guardando informe (.report.json / .report.md)...")
             write_report_files(report)
 
+        _emit_progress(progress_callback, 100, "Exportación completada.")
         return report
 
-    def run(self, options: ExportOptions) -> ExportReport:
+    def run(
+        self,
+        options: ExportOptions,
+        *,
+        progress_callback: Optional[ProgressCallback] = None,
+    ) -> ExportReport:
         """Extract live scene from configured SceneExtractor and run full export pipeline."""
         if self.extractor is None:
             from max2rhino.extraction.max_extractor import MaxSceneExtractor
 
             self.extractor = MaxSceneExtractor()
 
-        scene = self.extractor.extract(options)
-        report = self.export_from_scene_data(scene, options)
+        _emit_progress(progress_callback, 3, "Leyendo escena de 3ds Max 2027...")
+        extract_sig = inspect.signature(self.extractor.extract)
+        if "progress_callback" in extract_sig.parameters:
+            scene = self.extractor.extract(options, progress_callback=progress_callback)
+        else:
+            scene = self.extractor.extract(options)
+
+        report = self.export_from_scene_data(scene, options, progress_callback=progress_callback)
 
         if options.export_vrscene_companion:
+            _emit_progress(progress_callback, 98, "Exportando companion .vrscene...")
             try:
                 base_for_vrscene = report.output_vray_3dm_path or report.output_3dm_path
                 vrscene_path = export_vrscene_companion(
@@ -178,5 +212,6 @@ class ExportPipeline:
                 )
             if options.write_report_files:
                 write_report_files(report)
+            _emit_progress(progress_callback, 100, "Exportación completada.")
 
         return report

@@ -307,3 +307,34 @@ def test_cli_version_and_validate_dual(tmp_path: Path) -> None:
     assert proc_val.returncode == 0, proc_val.stdout + proc_val.stderr
     assert '"valid": true' in proc_val.stdout
     assert '"relocated_test": true' in proc_val.stdout
+
+
+def test_pipeline_progress_callback_is_monotonic_and_reaches_100(tmp_path: Path) -> None:
+    scene = SceneData(name="ProgDemo", source_units="Millimeters", target_units="Millimeters")
+    scene.objects.append(
+        SceneObject(
+            id="p1",
+            name="Quad",
+            mesh=MeshData(
+                vertices=[(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0), (0.0, 100.0, 0.0)],
+                faces=[(0, 1, 2, 3)],
+            ),
+        )
+    )
+    events: list[tuple[int, str]] = []
+    report = ExportPipeline().export_from_scene_data(
+        scene,
+        ExportOptions(
+            output_3dm_path=str(tmp_path / "Prog.3dm"),
+            export_dual_scenes=True,
+            export_vrmat_sidecar=True,
+            write_report_files=True,
+        ),
+        progress_callback=lambda pct, msg: events.append((pct, msg)),
+    )
+    assert report.success is True
+    assert len(events) >= 5
+    pcts = [p for p, _ in events]
+    assert pcts == sorted(pcts), f"Progress must be monotonic: {events}"
+    assert pcts[-1] == 100
+    assert all(bool(msg.strip()) for _, msg in events)
