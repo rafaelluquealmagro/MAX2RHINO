@@ -17,13 +17,14 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import rhino3dm as r3d
 
 from max2rhino.conversion.vrmat_writer import compute_vrmat_asset_urls
 from max2rhino.core.material_mapper import map_material_to_pbr
 from max2rhino.core.schema import (
+    ExportCancelledError,
     ExportOptions,
     ExportReport,
     IssueSeverity,
@@ -60,6 +61,14 @@ _PBR_SLOT_TO_RHINO_TEX_TYPE: Dict[str, r3d.TextureType] = {
     "opacity_ior": r3d.TextureType.PBR_OpacityIor,
     "subsurface": r3d.TextureType.PBR_Subsurface,
 }
+
+
+def _matrix_determinant_3x3(mat: Matrix4x4) -> float:
+    """Return the determinant of the upper-left 3x3 linear part of a 4x4 affine matrix."""
+    a, b, c = mat[0][0], mat[0][1], mat[0][2]
+    d, e, f = mat[1][0], mat[1][1], mat[1][2]
+    g, h, i = mat[2][0], mat[2][1], mat[2][2]
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
 
 
 def _to_rhino_transform(mat: Matrix4x4, scale: float) -> r3d.Transform:
@@ -236,6 +245,10 @@ class Rhino3dmWriter:
         paired_scene_name: Optional[str] = None,
         vrmat_filename: Optional[str] = None,
         record_issues: bool = True,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        start_pct: int = 68,
+        end_pct: int = 80,
     ) -> Path:
         target_units = normalize_unit_name(options.target_units or scene.target_units or scene.source_units)
         source_units = normalize_unit_name(scene.source_units)
@@ -293,15 +306,41 @@ class Rhino3dmWriter:
         exported_meshes = 0
         exported_instances = 0
         exported_proxies = 0
+        mirrored_corrected = 0
         split_multimat_count = 0
         total_quads = idef_quads
         total_tris = idef_tris
         total_ngons = idef_ngons
+        total_objs = len(scene.objects)
+        last_pct = start_pct
+        mode_label = "V-Ray" if material_mode == "vray" else "nativo"
 
-        for obj in scene.objects:
+        for obj_idx, obj in enumerate(scene.objects, start=1):
+            if cancel_check is not None and cancel_check():
+                raise ExportCancelledError("Exportación cancelada durante la escritura del archivo .3dm.")
+            if progress_callback is not None and total_objs > 0:
+                pct = start_pct + int((obj_idx / total_objs) * max(1, end_pct - start_pct))
+                if pct != last_pct or obj_idx == total_objs:
+                    last_pct = pct
+                    progress_callback(min(end_pct, pct), f"Escribiendo .3dm {mode_label} ({obj_idx}/{total_objs}): {obj.name}")
+
+            is_mirrored = _matrix_determinant_3x3(obj.transform) < 0.0
+
             if obj.instance_def_id and obj.instance_def_id in idef_id_to_index:
                 attrs = self._make_object_attributes(obj, layer_id_to_index, group_id_to_index, None)
                 attrs.SetUserString("Max2Rhino.GeometryType", "InstanceReference")
+                if is_mirrored:
+                    attrs.SetUserString("Max2Rhino.MirroredTransform", "true")
+                    if record_issues:
+                        report.add_issue(
+                            code="MIRRORED_INSTANCE_NOTE",
+                            severity=IssueSeverity.INFO,
+                            message=(
+                                f"Instancia '{obj.name}' posee escala negativa / espejo (det < 0). "
+                                "Rhino conserva la matriz reflejada; compruebe la orientación de sus caras al renderizar."
+                            ),
+                            object_name=obj.name,
+                        )
                 f.Objects.AddInstanceObject(
                     idef_id_to_index[obj.instance_def_id],
                     _to_rhino_transform(obj.transform, scale),
@@ -317,6 +356,8 @@ class Rhino3dmWriter:
                 bmax = obj.proxy.preview_bbox_max or (500.0, 500.0, 1000.0)
                 proxy_mesh = _create_bbox_mesh(bmin, bmax, scale)
                 proxy_mesh.Transform(_to_rhino_transform(obj.transform, scale))
+                if is_mirrored:
+                    proxy_mesh.Flip(True, True, True)
                 mat_idx = self._resolve_single_material_index(obj.proxy.material_id, mat_id_to_index)
                 attrs = self._make_object_attributes(obj, layer_id_to_index, group_id_to_index, mat_idx)
                 attrs.SetUserString("Max2Rhino.IsProxyPlaceholder", "true")
@@ -358,9 +399,23 @@ class Rhino3dmWriter:
                     )
 
             xf = _to_rhino_transform(obj.transform, scale)
+            if is_mirrored:
+                mirrored_corrected += 1
+                if record_issues:
+                    report.add_issue(
+                        code="MIRRORED_TRANSFORM_CORRECTED",
+                        severity=IssueSeverity.INFO,
+                        message=(
+                            f"Malla '{obj.name}' tenía escala negativa / espejo (det < 0); "
+                            "se invirtió el orden de vértices y normales (Mesh.Flip) para mantener las caras hacia afuera."
+                        ),
+                        object_name=obj.name,
+                    )
             for slot_id, sub_mesh_data in sub_meshes.items():
                 rmesh, ngons = _build_rhino_mesh(sub_mesh_data, scale, preserve_polygons=options.preserve_polygons)
                 rmesh.Transform(xf)
+                if is_mirrored:
+                    rmesh.Flip(True, True, True)
                 total_quads += rmesh.Faces.QuadCount
                 total_tris += rmesh.Faces.TriangleCount
                 total_ngons += ngons
@@ -381,6 +436,8 @@ class Rhino3dmWriter:
                     target_mat_id = obj.material_id
                 mat_idx = self._resolve_single_material_index(target_mat_id, mat_id_to_index)
                 attrs = self._make_object_attributes(obj, layer_id_to_index, group_id_to_index, mat_idx)
+                if is_mirrored:
+                    attrs.SetUserString("Max2Rhino.MirroredFlipped", "true")
                 if ngons > 0:
                     attrs.SetUserString("Max2Rhino.OriginalNgonCount", str(ngons))
                 if did_split:
@@ -422,6 +479,7 @@ class Rhino3dmWriter:
                     "meshes_written": exported_meshes,
                     "instances_written": exported_instances,
                     "proxies_written": exported_proxies,
+                    "mirrored_meshes_corrected": mirrored_corrected,
                     "quads_written": total_quads,
                     "triangles_written": total_tris,
                     "ngons_decomposed": total_ngons,

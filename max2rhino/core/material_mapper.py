@@ -264,6 +264,22 @@ def map_material_to_pbr(
                         f"La textura de glossiness '{tex.relative_path}' en '{mat.name}' se enlazó al slot PBR Roughness; revise si requiere inversión (1 - glossiness) en el visor nativo de Rhino.",
                     )
                 )
+        elif tex_to_bind.is_normal_map and tex_to_bind.extra.get("flip_green"):
+            flipped_rel = tex_to_bind.extra.get("native_opengl_normal_relative_path")
+            if prefer_inverted_roughness and flipped_rel:
+                tex_to_bind = replace(
+                    tex_to_bind,
+                    relative_path=str(flipped_rel),
+                    treat_as_linear=True,
+                )
+            elif prefer_inverted_roughness:
+                mapped.notes.append(
+                    (
+                        "NORMAL_MAP_FLIP_GREEN_NOTE",
+                        IssueSeverity.WARNING,
+                        f"El normal map '{tex_to_bind.relative_path}' en '{mat.name}' tiene flip_green activo; revise la orientación del canal verde (DirectX/OpenGL) en el visor nativo de Rhino.",
+                    )
+                )
 
         # Prefer explicit normal map over bump if both exist on the same slot.
         if target_slot in mapped.pbr_textures and mapped.pbr_textures[target_slot].is_normal_map and not tex_to_bind.is_normal_map:

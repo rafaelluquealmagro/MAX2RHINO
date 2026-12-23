@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from max2rhino.core.schema import (
     CameraData,
+    ExportCancelledError,
     ExportIssue,
     ExportOptions,
     GroupData,
@@ -160,6 +161,7 @@ class MaxSceneExtractor(SceneExtractor):
         options: ExportOptions,
         *,
         progress_callback: Optional[Callable[[int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> SceneData:
         rt = self.rt
         self._materials.clear()
@@ -173,6 +175,10 @@ class MaxSceneExtractor(SceneExtractor):
         def _report(pct: int, msg: str) -> None:
             if progress_callback is not None:
                 progress_callback(max(0, min(100, int(pct))), msg)
+
+        def _check_cancel() -> None:
+            if cancel_check is not None and cancel_check():
+                raise ExportCancelledError("Exportación cancelada durante la extracción de la escena.")
 
         # Detect source units (read-only)
         raw_unit = str(_safe_getattr(rt.units, "SystemType", "millimeters"))
@@ -204,6 +210,7 @@ class MaxSceneExtractor(SceneExtractor):
             )
 
         # Extract layers
+        _check_cancel()
         _report(5, "Leyendo capas y jerarquías...")
         self._extract_layers()
 
@@ -214,6 +221,7 @@ class MaxSceneExtractor(SceneExtractor):
         total_nodes = len(raw_nodes)
         last_pct = 5
         for idx, node in enumerate(raw_nodes, start=1):
+            _check_cancel()
             if total_nodes > 0:
                 pct = 6 + int((idx / total_nodes) * 44)
                 if pct != last_pct or idx == total_nodes:
@@ -718,7 +726,9 @@ class MaxSceneExtractor(SceneExtractor):
             data.reflection_glossiness = float(_safe_getattr(max_mat, "reflection_glossiness", 1.0))
             data.use_roughness = bool(_safe_getattr(max_mat, "brdf_useRoughness", False))
             if data.use_roughness:
-                data.roughness = 1.0 - data.reflection_glossiness
+                # In V-Ray 5+/7 "Use roughness" mode, reflection_glossiness stores roughness directly
+                # (0.0 = mirror, 1.0 = matte). Raw value is also preserved in raw_params for auditing.
+                data.roughness = data.reflection_glossiness
             data.metalness = float(_safe_getattr(max_mat, "reflection_metalness", 0.0))
             data.fresnel_reflections = bool(_safe_getattr(max_mat, "reflection_fresnel", True))
             data.fresnel_ior = float(_safe_getattr(max_mat, "reflection_ior", 1.6))
@@ -750,7 +760,9 @@ class MaxSceneExtractor(SceneExtractor):
             for slot_name, prop_name in slot_props:
                 texmap = _safe_getattr(max_mat, prop_name)
                 if texmap is not None:
-                    self._collect_texmap_recursive(texmap, slot_name, data.textures, chain=[])
+                    self._collect_texmap_recursive(
+                        texmap, slot_name, data.textures, chain=[], mat_data=data
+                    )
             data.raw_params = {
                 "class": cls_name,
                 "brdf_useRoughness": data.use_roughness,
@@ -768,7 +780,7 @@ class MaxSceneExtractor(SceneExtractor):
             data.emission_multiplier = float(_safe_getattr(max_mat, "multiplier", 1.0))
             texmap = _safe_getattr(max_mat, "texmap")
             if texmap is not None:
-                self._collect_texmap_recursive(texmap, "emission", data.textures, chain=[])
+                self._collect_texmap_recursive(texmap, "emission", data.textures, chain=[], mat_data=data)
         elif cls_name == "PhysicalMaterial":
             data.diffuse_color = _color_to_rgb(_safe_getattr(max_mat, "base_color"))
             data.metalness = float(_safe_getattr(max_mat, "metalness", 0.0))
@@ -786,17 +798,17 @@ class MaxSceneExtractor(SceneExtractor):
             ]:
                 texmap = _safe_getattr(max_mat, prop_name)
                 if texmap is not None:
-                    self._collect_texmap_recursive(texmap, slot_name, data.textures, chain=[])
+                    self._collect_texmap_recursive(texmap, slot_name, data.textures, chain=[], mat_data=data)
         else:
             # Generic Standard / legacy fallback
             data.diffuse_color = _color_to_rgb(_safe_getattr(max_mat, "diffuse"))
             data.opacity = float(_safe_getattr(max_mat, "opacity", 100.0)) / 100.0
             diff_map = _safe_getattr(max_mat, "diffuseMap")
             if diff_map is not None:
-                self._collect_texmap_recursive(diff_map, "diffuse", data.textures, chain=[])
+                self._collect_texmap_recursive(diff_map, "diffuse", data.textures, chain=[], mat_data=data)
             bump_map = _safe_getattr(max_mat, "bumpMap")
             if bump_map is not None:
-                self._collect_texmap_recursive(bump_map, "bump", data.textures, chain=[])
+                self._collect_texmap_recursive(bump_map, "bump", data.textures, chain=[], mat_data=data)
 
         return mat_id
 
@@ -807,12 +819,53 @@ class MaxSceneExtractor(SceneExtractor):
         out_list: List[TextureRef],
         chain: List[str],
         depth: int = 0,
+        mat_data: Optional[MaterialData] = None,
+        flip_green: bool = False,
     ) -> None:
         if texmap is None or depth > 8:
             return
         rt = self.rt
         cls_name = str(rt.classOf(texmap))
         is_indirect = len(chain) > 0
+
+        # VRayColor: extract its solid RGB directly instead of silently dropping it.
+        if cls_name == "VRayColor":
+            raw_col = _safe_getattr(texmap, "color") or _safe_getattr(texmap, "rgb")
+            rgb = _color_to_rgb(raw_col, (0.7, 0.7, 0.7))
+            if mat_data is not None and not is_indirect:
+                slot_low = slot.lower()
+                if slot_low in ("diffuse", "base_color", "albedo"):
+                    mat_data.diffuse_color = rgb
+                elif slot_low in ("reflection", "specular"):
+                    mat_data.reflection_color = rgb
+                elif slot_low in ("refraction",):
+                    mat_data.refraction_color = rgb
+                elif slot_low in ("emission", "self_illumination"):
+                    mat_data.emission_color = rgb
+                self._issues.append(
+                    ExportIssue(
+                        code="VRAY_COLOR_FLATTENED",
+                        severity=IssueSeverity.INFO,
+                        message=(
+                            f"Nodo VRayColor en slot '{slot}' del material '{mat_data.name}' "
+                            f"convertido a color sólido RGB ({rgb[0]:.2f}, {rgb[1]:.2f}, {rgb[2]:.2f})."
+                        ),
+                        material_name=mat_data.name,
+                    )
+                )
+            elif mat_data is not None:
+                self._issues.append(
+                    ExportIssue(
+                        code="VRAY_COLOR_NESTED_NOTE",
+                        severity=IssueSeverity.INFO,
+                        message=(
+                            f"Nodo VRayColor anidado ({' > '.join(chain)}) en slot '{slot}' del "
+                            f"material '{mat_data.name}' no puede aplanarse automáticamente; revise en Rhino."
+                        ),
+                        material_name=mat_data.name,
+                    )
+                )
+            return
 
         if cls_name in ("Bitmaptexture", "VRayBitmap", "VRayHDRI"):
             filename = str(
@@ -826,6 +879,27 @@ class MaxSceneExtractor(SceneExtractor):
             u_off = float(_safe_getattr(coords, "U_Offset", 0.0)) if coords else 0.0
             v_off = float(_safe_getattr(coords, "V_Offset", 0.0)) if coords else 0.0
             w_ang = float(_safe_getattr(coords, "W_Angle", 0.0)) if coords else 0.0
+            map_channel = int(_safe_getattr(coords, "mapChannel", 1) or 1) if coords else 1
+
+            extra: Dict[str, Any] = {}
+            if flip_green:
+                extra["flip_green"] = True
+            if map_channel != 1:
+                extra["map_channel"] = map_channel
+                self._issues.append(
+                    ExportIssue(
+                        code="UV_CHANNEL_NON_PRIMARY_WARNING",
+                        severity=IssueSeverity.WARNING,
+                        message=(
+                            f"La textura '{filename}' en slot '{slot}'"
+                            + (f" del material '{mat_data.name}'" if mat_data else "")
+                            + f" usa Map Channel {map_channel}. Actualmente Max2Rhino exporta solo el canal UV 1."
+                        ),
+                        material_name=mat_data.name if mat_data else None,
+                        asset_path=filename,
+                    )
+                )
+
             out_list.append(
                 TextureRef(
                     slot=slot,
@@ -836,6 +910,7 @@ class MaxSceneExtractor(SceneExtractor):
                     offset_uv=(u_off, v_off),
                     rotation_rad=math.radians(w_ang),
                     is_normal_map=any("normal" in c.lower() for c in chain),
+                    extra=extra,
                 )
             )
             return
@@ -854,8 +929,15 @@ class MaxSceneExtractor(SceneExtractor):
             for sub_prop in ("texture_map_x", "map1", "map2", "color1", "color2", "occluded_color", "unoccluded_color"):
                 sub = _safe_getattr(texmap, sub_prop)
                 if sub is not None and str(rt.superClassOf(sub)) == "textureMap":
-                    self._collect_texmap_recursive(sub, slot, out_list, chain + [cls_name], depth + 1)
+                    self._collect_texmap_recursive(
+                        sub, slot, out_list, chain + [cls_name], depth + 1, mat_data=mat_data, flip_green=flip_green
+                    )
             return
+
+        # Propagate flip_green from VRayNormalMap / Normal_Bump down to nested bitmap
+        node_flip_green = flip_green or bool(_safe_getattr(texmap, "flip_green", False)) or bool(
+            _safe_getattr(texmap, "flipgreen", False)
+        )
 
         # Wrapper / composite maps (ColorCorrection, VRayNormalMap, Composite, Mix, etc.)
         new_chain = chain + [cls_name]
@@ -875,14 +957,24 @@ class MaxSceneExtractor(SceneExtractor):
             if sub is not None and str(rt.superClassOf(sub)) == "textureMap":
                 found_sub = True
                 target_slot = "normal" if prop == "normal_map" else slot
-                self._collect_texmap_recursive(sub, target_slot, out_list, new_chain, depth + 1)
+                self._collect_texmap_recursive(
+                    sub,
+                    target_slot,
+                    out_list,
+                    new_chain,
+                    depth + 1,
+                    mat_data=mat_data,
+                    flip_green=node_flip_green if prop == "normal_map" else flip_green,
+                )
 
         map_list = _safe_getattr(texmap, "mapList")
         if map_list:
             for sub in map_list:
                 if sub is not None and str(rt.superClassOf(sub)) == "textureMap":
                     found_sub = True
-                    self._collect_texmap_recursive(sub, slot, out_list, new_chain, depth + 1)
+                    self._collect_texmap_recursive(
+                        sub, slot, out_list, new_chain, depth + 1, mat_data=mat_data, flip_green=flip_green
+                    )
 
         if not found_sub and cls_name not in _WRAPPER_MAP_CLASSES:
             out_list.append(

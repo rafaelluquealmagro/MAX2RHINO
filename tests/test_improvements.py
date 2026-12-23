@@ -338,3 +338,169 @@ def test_pipeline_progress_callback_is_monotonic_and_reaches_100(tmp_path: Path)
     assert pcts == sorted(pcts), f"Progress must be monotonic: {events}"
     assert pcts[-1] == 100
     assert all(bool(msg.strip()) for _, msg in events)
+
+
+def test_mirrored_mesh_flips_winding_and_keeps_outward_normals(tmp_path: Path) -> None:
+    import pytest
+
+    mirror_x = (
+        (-1.0, 0.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0, 0.0),
+        (0.0, 0.0, 0.0, 1.0),
+    )
+    scene = SceneData(name="MirrorTest", source_units="Millimeters", target_units="Millimeters")
+    scene.objects.append(
+        SceneObject(
+            id="mir1",
+            name="MirroredQuad",
+            transform=mirror_x,
+            mesh=MeshData(
+                vertices=[(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0), (0.0, 100.0, 0.0)],
+                faces=[(0, 1, 2, 3)],
+            ),
+        )
+    )
+    report = ExportPipeline().export_from_scene_data(
+        scene,
+        ExportOptions(
+            output_3dm_path=str(tmp_path / "Mirror.3dm"),
+            export_dual_scenes=False,
+            export_vrmat_sidecar=False,
+            write_report_files=False,
+        ),
+    )
+    assert report.success is True
+    assert report.stats.get("mirrored_meshes_corrected") == 1
+    assert any(i.code == "MIRRORED_TRANSFORM_CORRECTED" for i in report.issues)
+
+    doc = r3d.File3dm.Read(str(tmp_path / "Mirror.3dm"))
+    assert doc is not None
+    obj = next(o for o in doc.Objects if o.Geometry.ObjectType == r3d.ObjectType.Mesh)
+    mesh = obj.Geometry
+    # Normal must point +Z after Flip(True, True, True) corrected the negative determinant
+    assert mesh.Normals[0].Z == pytest.approx(1.0, abs=1e-4)
+    assert obj.Attributes.GetUserString("Max2Rhino.MirroredFlipped") == "true"
+
+
+def test_normal_flip_green_targets_only_native_scene(tmp_path: Path) -> None:
+    from max2rhino.textures.normal_utils import flip_normal_green_channel
+
+    src_dir = tmp_path / "src_nrm"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    nrm_path = src_dir / "brick_nrm.png"
+    Image.new("RGB", (8, 8), color=(128, 200, 255)).save(nrm_path, format="PNG")
+
+    # Direct helper check
+    flipped = flip_normal_green_channel(nrm_path, tmp_path / "direct_nrm")
+    assert flipped is not None and flipped.is_file()
+    with Image.open(flipped) as fimg:
+        assert fimg.getpixel((0, 0)) == (128, 55, 255)
+    with Image.open(nrm_path) as oimg:
+        assert oimg.getpixel((0, 0)) == (128, 200, 255)
+
+    scene = SceneData(name="NormalFlip", source_units="Millimeters", target_units="Millimeters")
+    scene.materials["mat_nrm"] = MaterialData(
+        id="mat_nrm",
+        name="BrickDX",
+        textures=[
+            TextureRef(
+                slot="normal",
+                source_path=str(nrm_path),
+                is_normal_map=True,
+                extra={"flip_green": True},
+            )
+        ],
+    )
+    scene.objects.append(
+        SceneObject(
+            id="q1",
+            name="Wall",
+            material_id="mat_nrm",
+            mesh=MeshData(
+                vertices=[(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0), (0.0, 100.0, 0.0)],
+                faces=[(0, 1, 2, 3)],
+                uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            ),
+        )
+    )
+    out_dir = tmp_path / "nrm_export"
+    report = ExportPipeline().export_from_scene_data(
+        scene,
+        ExportOptions(
+            output_3dm_path=str(out_dir / "Wall.3dm"),
+            export_dual_scenes=True,
+            export_vrmat_sidecar=True,
+            write_report_files=False,
+        ),
+    )
+    assert report.success is True
+    assert any(i.code == "NORMAL_MAP_GREEN_FLIPPED_FOR_NATIVE" for i in report.issues)
+
+    native_doc = r3d.File3dm.Read(str(out_dir / "Wall.3dm"))
+    vray_doc = r3d.File3dm.Read(str(out_dir / "Wall_VRAY.3dm"))
+    assert native_doc is not None and vray_doc is not None
+    ntex = native_doc.Materials[0].GetTexture(r3d.TextureType.Bump)
+    vtex = vray_doc.Materials[0].GetTexture(r3d.TextureType.Bump)
+    assert ntex is not None and ntex.FileName == "Textures/brick_nrm_opengl.png"
+    assert vtex is not None and vtex.FileName == "Textures/brick_nrm.png"
+
+
+def test_cooperative_cancel_and_portable_zip_bundle(tmp_path: Path) -> None:
+    import zipfile
+    import pytest
+    from max2rhino.core.schema import ExportCancelledError
+
+    src_tex = _make_solid_png(tmp_path / "src" / "albedo.png", value=(120, 160, 200))
+    scene = SceneData(name="ZipCancel", source_units="Millimeters", target_units="Millimeters")
+    scene.materials["m"] = MaterialData(
+        id="m",
+        name="Paint",
+        textures=[TextureRef(slot="diffuse", source_path=str(src_tex))],
+    )
+    scene.objects.append(
+        SceneObject(
+            id="o1",
+            name="Panel",
+            material_id="m",
+            mesh=MeshData(
+                vertices=[(0.0, 0.0, 0.0), (100.0, 0.0, 0.0), (100.0, 100.0, 0.0), (0.0, 100.0, 0.0)],
+                faces=[(0, 1, 2, 3)],
+                uvs=[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            ),
+        )
+    )
+
+    # Cancel check must abort cleanly
+    with pytest.raises(ExportCancelledError):
+        ExportPipeline().export_from_scene_data(
+            scene,
+            ExportOptions(output_3dm_path=str(tmp_path / "cancelled" / "C.3dm")),
+            cancel_check=lambda: True,
+        )
+
+    # Portable ZIP must contain only relative exported entries
+    zip_out = tmp_path / "zip_out"
+    report = ExportPipeline().export_from_scene_data(
+        scene,
+        ExportOptions(
+            output_3dm_path=str(zip_out / "Pkg.3dm"),
+            export_dual_scenes=True,
+            export_vrmat_sidecar=True,
+            export_zip_bundle=True,
+            write_report_files=True,
+        ),
+    )
+    assert report.success is True
+    assert report.zip_bundle_path is not None
+    zip_file = Path(report.zip_bundle_path)
+    assert zip_file.is_file()
+    with zipfile.ZipFile(zip_file, "r") as zf:
+        names = set(zf.namelist())
+    assert "Pkg.3dm" in names
+    assert "Pkg_VRAY.3dm" in names
+    assert "Pkg.vrmat" in names
+    assert "Pkg.report.json" in names
+    assert "Pkg.report.md" in names
+    assert "Textures/albedo.png" in names
+    assert not any(n.startswith("/") or ".." in n or ":" in n for n in names)

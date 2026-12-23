@@ -17,20 +17,28 @@ from typing import Callable, Optional, Tuple
 
 from max2rhino.conversion.rhino_writer import Rhino3dmWriter
 from max2rhino.conversion.vrmat_writer import write_vrmat_library
-from max2rhino.core.schema import ExportOptions, ExportReport, IssueSeverity, SceneData
+from max2rhino.core.schema import ExportCancelledError, ExportOptions, ExportReport, IssueSeverity, SceneData
 from max2rhino.core.units import normalize_unit_name
 from max2rhino.extraction.base import SceneExtractor
 from max2rhino.extraction.vrscene_bridge import export_vrscene_companion
 from max2rhino.textures.manager import TextureManager
+from max2rhino.validation.packager import create_portable_zip_bundle
 from max2rhino.validation.reporter import write_report_files
 from max2rhino.validation.validator import validate_3dm_bundle
 
 ProgressCallback = Callable[[int, str], None]
+CancelCheck = Callable[[], bool]
 
 
 def _emit_progress(callback: Optional[ProgressCallback], percent: int, message: str) -> None:
     if callback is not None:
         callback(max(0, min(100, int(percent))), message)
+
+
+def _check_cancel(cancel_check: Optional[CancelCheck], phase: str = "") -> None:
+    if cancel_check is not None and cancel_check():
+        msg = f"Exportación cancelada ({phase})." if phase else "Exportación cancelada."
+        raise ExportCancelledError(msg)
 
 
 def resolve_dual_scene_paths(requested_path: str | Path) -> Tuple[Path, Path, Path]:
@@ -59,8 +67,10 @@ class ExportPipeline:
         options: ExportOptions,
         *,
         progress_callback: Optional[ProgressCallback] = None,
+        cancel_check: Optional[CancelCheck] = None,
     ) -> ExportReport:
-        """Run texture packaging, dual `.3dm` writing, `.vrmat` sidecar, validation, and reporting."""
+        """Run texture packaging, dual `.3dm` writing, `.vrmat` sidecar, validation, reporting, and optional `.zip`."""
+        _check_cancel(cancel_check, "inicio")
         native_3dm, vray_3dm, vrmat_path = resolve_dual_scene_paths(options.output_3dm_path)
         out_dir = native_3dm.parent
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -83,18 +93,27 @@ class ExportPipeline:
         # 1. Collect & deduplicate ALL textures ONCE into shared root Textures/
         _emit_progress(progress_callback, 52, "Copiando y deduplicando texturas en Textures/...")
         tex_manager = TextureManager(out_dir, folder_name=options.textures_folder_name)
-        tex_manager.collect_for_scene(scene, report)
+        tex_manager.collect_for_scene(
+            scene,
+            report,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+            start_pct=52,
+            end_pct=64,
+        )
 
+        _check_cancel(cancel_check, "vrmat")
         # 2. Optionally write portable `.vrmat` XML material library referencing relative Textures/
         vrmat_filename: Optional[str] = None
         if options.export_vrmat_sidecar and (options.export_dual_scenes or scene.materials):
-            _emit_progress(progress_callback, 64, "Generando biblioteca V-Ray (.vrmat)...")
+            _emit_progress(progress_callback, 65, "Generando biblioteca V-Ray (.vrmat)...")
             written_vrmat = write_vrmat_library(scene, vrmat_path)
             report.vrmat_path = str(written_vrmat)
             vrmat_filename = written_vrmat.name
 
+        _check_cancel(cancel_check, "escritura .3dm")
         # 3. Write native Rhino `.3dm` (`<Name>.3dm`)
-        _emit_progress(progress_callback, 70, f"Escribiendo {native_3dm.name} (materiales nativos)...")
+        _emit_progress(progress_callback, 68, f"Escribiendo {native_3dm.name} (materiales nativos)...")
         writer = Rhino3dmWriter()
         written_native = writer.write(
             scene,
@@ -105,10 +124,15 @@ class ExportPipeline:
             paired_scene_name=vray_3dm.name if options.export_dual_scenes else None,
             vrmat_filename=None,
             record_issues=True,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+            start_pct=68,
+            end_pct=80,
         )
 
         # 4. Validate native `.3dm`
-        _emit_progress(progress_callback, 80, f"Validando {native_3dm.name}...")
+        _check_cancel(cancel_check, "validación nativa")
+        _emit_progress(progress_callback, 81, f"Validando {native_3dm.name}...")
         validation_native = validate_3dm_bundle(
             written_native,
             textures_folder_name=options.textures_folder_name,
@@ -119,7 +143,8 @@ class ExportPipeline:
 
         # 5. Write V-Ray variant (`<Name>_VRAY.3dm`) sharing EXACT SAME root Textures/
         if options.export_dual_scenes:
-            _emit_progress(progress_callback, 85, f"Escribiendo {vray_3dm.name} (variante V-Ray)...")
+            _check_cancel(cancel_check, "escritura _VRAY.3dm")
+            _emit_progress(progress_callback, 84, f"Escribiendo {vray_3dm.name} (variante V-Ray)...")
             written_vray = writer.write(
                 scene,
                 options,
@@ -129,8 +154,12 @@ class ExportPipeline:
                 paired_scene_name=native_3dm.name,
                 vrmat_filename=vrmat_filename,
                 record_issues=False,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+                start_pct=84,
+                end_pct=92,
             )
-            _emit_progress(progress_callback, 92, f"Validando {vray_3dm.name}...")
+            _emit_progress(progress_callback, 93, f"Validando {vray_3dm.name}...")
             validation_vray = validate_3dm_bundle(
                 written_vray,
                 textures_folder_name=options.textures_folder_name,
@@ -159,8 +188,26 @@ class ExportPipeline:
 
         # 6. Write report files alongside native `.3dm`
         if options.write_report_files:
-            _emit_progress(progress_callback, 96, "Guardando informe (.report.json / .report.md)...")
+            _emit_progress(progress_callback, 95, "Guardando informe (.report.json / .report.md)...")
             write_report_files(report)
+
+        # 7. Optional portable ZIP bundle
+        if options.export_zip_bundle:
+            _check_cancel(cancel_check, "empaquetado ZIP")
+            _emit_progress(progress_callback, 97, "Creando archivo .zip portable...")
+            zip_path = create_portable_zip_bundle(
+                report,
+                textures_folder_name=options.textures_folder_name,
+            )
+            report.zip_bundle_path = str(zip_path)
+            report.add_issue(
+                code="ZIP_BUNDLE_CREATED",
+                severity=IssueSeverity.INFO,
+                message=f"Paquete portable ZIP generado: '{zip_path.name}'.",
+                asset_path=zip_path.name,
+            )
+            if options.write_report_files:
+                write_report_files(report)
 
         _emit_progress(progress_callback, 100, "Exportación completada.")
         return report
@@ -170,6 +217,7 @@ class ExportPipeline:
         options: ExportOptions,
         *,
         progress_callback: Optional[ProgressCallback] = None,
+        cancel_check: Optional[CancelCheck] = None,
     ) -> ExportReport:
         """Extract live scene from configured SceneExtractor and run full export pipeline."""
         if self.extractor is None:
@@ -177,17 +225,26 @@ class ExportPipeline:
 
             self.extractor = MaxSceneExtractor()
 
+        _check_cancel(cancel_check, "inicio")
         _emit_progress(progress_callback, 3, "Leyendo escena de 3ds Max 2027...")
         extract_sig = inspect.signature(self.extractor.extract)
+        kwargs: dict = {}
         if "progress_callback" in extract_sig.parameters:
-            scene = self.extractor.extract(options, progress_callback=progress_callback)
-        else:
-            scene = self.extractor.extract(options)
+            kwargs["progress_callback"] = progress_callback
+        if "cancel_check" in extract_sig.parameters:
+            kwargs["cancel_check"] = cancel_check
+        scene = self.extractor.extract(options, **kwargs)
 
-        report = self.export_from_scene_data(scene, options, progress_callback=progress_callback)
+        report = self.export_from_scene_data(
+            scene,
+            options,
+            progress_callback=progress_callback,
+            cancel_check=cancel_check,
+        )
 
         if options.export_vrscene_companion:
-            _emit_progress(progress_callback, 98, "Exportando companion .vrscene...")
+            _check_cancel(cancel_check, "vrscene")
+            _emit_progress(progress_callback, 99, "Exportando companion .vrscene...")
             try:
                 base_for_vrscene = report.output_vray_3dm_path or report.output_3dm_path
                 vrscene_path = export_vrscene_companion(

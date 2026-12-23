@@ -279,6 +279,10 @@ class SceneData:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+class ExportCancelledError(RuntimeError):
+    """Raised cleanly when the user cancels an in-progress export."""
+
+
 @dataclass
 class ExportOptions:
     """User-configurable export options shared by CLI, API, and Qt UI."""
@@ -296,6 +300,7 @@ class ExportOptions:
     export_dual_scenes: bool = True  # Writes <Name>.3dm (native Rhino) + <Name>_VRAY.3dm sharing root Textures/
     export_vrmat_sidecar: bool = True  # Writes <Name>.vrmat XML with relative Textures/ paths alongside _VRAY.3dm
     export_vrscene_companion: bool = False
+    export_zip_bundle: bool = False  # Optional portable .zip archive containing exported files + Textures/
     write_report_files: bool = True
     rhino_version: int = 8
 
@@ -309,6 +314,7 @@ class ExportReport:
     textures_dir: str
     output_vray_3dm_path: Optional[str] = None
     vrmat_path: Optional[str] = None
+    zip_bundle_path: Optional[str] = None
     source_file: str = ""
     source_units: str = ""
     target_units: str = ""
@@ -352,6 +358,7 @@ class ExportReport:
             "output_3dm_path": self.output_3dm_path,
             "output_vray_3dm_path": self.output_vray_3dm_path,
             "vrmat_path": self.vrmat_path,
+            "zip_bundle_path": self.zip_bundle_path,
             "textures_dir": self.textures_dir,
             "source_file": self.source_file,
             "source_units": self.source_units,

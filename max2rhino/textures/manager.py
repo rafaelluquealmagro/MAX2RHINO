@@ -17,11 +17,19 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from max2rhino.core.schema import ExportReport, IssueSeverity, MaterialData, SceneData, TextureRef
+from max2rhino.core.schema import (
+    ExportCancelledError,
+    ExportReport,
+    IssueSeverity,
+    MaterialData,
+    SceneData,
+    TextureRef,
+)
 
 from .glossiness import invert_glossiness_to_roughness
+from .normal_utils import flip_normal_green_channel
 
 _INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _UDIM_TOKEN_RE = re.compile(r"(<UDIM>|%04d)", re.IGNORECASE)
@@ -124,6 +132,7 @@ class TextureManager:
         self._source_to_entry: Dict[str, Tuple[str, str]] = {}
         self._used_names_lower: Set[str] = set()
         self._inverted_roughness_rel: Set[str] = set()
+        self._flipped_normal_rel: Set[str] = set()
         self._warned_udim_keys: Set[str] = set()
         self._warned_special_ext: Set[str] = set()
 
@@ -131,17 +140,41 @@ class TextureManager:
         self.textures_dir.mkdir(parents=True, exist_ok=True)
         return self.textures_dir
 
-    def collect_for_scene(self, scene: SceneData, report: ExportReport) -> None:
+    def collect_for_scene(
+        self,
+        scene: SceneData,
+        report: ExportReport,
+        *,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        start_pct: int = 52,
+        end_pct: int = 64,
+    ) -> None:
         """Process all textures referenced directly or indirectly in the scene."""
         self.ensure_dir()
 
+        total_items = sum(len(m.textures) for m in scene.materials.values()) + sum(
+            int(bool(l.dome_texture_path)) + int(bool(l.ies_path)) for l in scene.lights
+        )
+        done = 0
+
+        def _tick(label: str) -> None:
+            nonlocal done
+            if cancel_check is not None and cancel_check():
+                raise ExportCancelledError("Exportación cancelada durante la copia de texturas.")
+            done += 1
+            if progress_callback is not None and total_items > 0:
+                pct = start_pct + int((done / total_items) * max(1, end_pct - start_pct))
+                progress_callback(min(end_pct, pct), f"Copiando textura {done}/{total_items}: {label}")
+
         # Walk all materials (including Multi/Sub-Object children and Blend/nested graphs)
         for mat in scene.materials.values():
-            self._collect_material_textures(mat, scene.materials, report, visited=set())
+            self._collect_material_textures(mat, scene.materials, report, visited=set(), tick=_tick)
 
         # Also collect external lighting assets (dome HDRIs, IES profiles)
         for light in scene.lights:
             if light.dome_texture_path:
+                _tick(Path(light.dome_texture_path).name)
                 rel = self._copy_asset(
                     source_path=light.dome_texture_path,
                     report=report,
@@ -152,6 +185,7 @@ class TextureManager:
                 if rel:
                     light.raw_params["relative_dome_texture_path"] = rel
             if light.ies_path:
+                _tick(Path(light.ies_path).name)
                 rel = self._copy_asset(
                     source_path=light.ies_path,
                     report=report,
@@ -168,23 +202,27 @@ class TextureManager:
         all_materials: Dict[str, MaterialData],
         report: ExportReport,
         visited: Set[str],
+        tick: Optional[Callable[[str], None]] = None,
     ) -> None:
         if mat.id in visited:
             return
         visited.add(mat.id)
 
         for tex in mat.textures:
+            if tick is not None:
+                label = Path(tex.source_path).name if tex.source_path else (tex.procedural_type or tex.slot)
+                tick(label)
             self._process_texture_ref(tex, mat.name, report, use_roughness=mat.use_roughness)
 
         # Follow sub-materials and nested materials so indirect textures are never missed.
         for sub_id in mat.sub_materials.values():
             sub_mat = all_materials.get(sub_id)
             if sub_mat is not None:
-                self._collect_material_textures(sub_mat, all_materials, report, visited)
+                self._collect_material_textures(sub_mat, all_materials, report, visited, tick=tick)
         for nested_id in mat.nested_material_ids:
             nested_mat = all_materials.get(nested_id)
             if nested_mat is not None:
-                self._collect_material_textures(nested_mat, all_materials, report, visited)
+                self._collect_material_textures(nested_mat, all_materials, report, visited, tick=tick)
 
     def _process_texture_ref(
         self,
@@ -326,6 +364,34 @@ class TextureManager:
                             ),
                             material_name=material_name,
                             asset_path=inv_rel,
+                        )
+
+            # Optional DirectX -> OpenGL green-channel flip for native Rhino PBR scene only.
+            if (
+                tex.is_normal_map
+                and tex.extra.get("flip_green")
+                and not tex.extra.get("is_udim")
+            ):
+                flipped_path = flip_normal_green_channel(
+                    source_path=tex.source_path,
+                    textures_dir=self.textures_dir,
+                    output_stem=Path(rel).stem,
+                )
+                if flipped_path is not None:
+                    flipped_rel = f"{self.folder_name}/{flipped_path.name}"
+                    self._used_names_lower.add(flipped_path.name.lower())
+                    tex.extra["native_opengl_normal_relative_path"] = flipped_rel
+                    if flipped_rel not in self._flipped_normal_rel:
+                        self._flipped_normal_rel.add(flipped_rel)
+                        report.add_issue(
+                            code="NORMAL_MAP_GREEN_FLIPPED_FOR_NATIVE",
+                            severity=IssueSeverity.INFO,
+                            message=(
+                                f"Normal map '{rel}' con flip_green convertido a '{flipped_rel}' "
+                                "para el PBR nativo (<Nombre>.3dm). El original permanece intacto para _VRAY.3dm y .vrmat."
+                            ),
+                            material_name=material_name,
+                            asset_path=flipped_rel,
                         )
         else:
             tex.exists = False
