@@ -83,6 +83,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-dev.ps1 -Rollback
 powershell -ExecutionPolicy Bypass -File .\scripts\update-dev.ps1 -Rollback -BackupPath "$env:LOCALAPPDATA\Max2Rhino\backups\Max2Rhino.bundle_YYYYMMDDTHHMMSSZ"
 ```
 
+### Desinstalación segura (`uninstall-dev.ps1`)
+Elimina **únicamente** `Max2Rhino.bundle` de `%APPDATA%\Autodesk\ApplicationPlugins` y crea un respaldo previo en `%LOCALAPPDATA%\Max2Rhino\backups\` salvo que se pase `-SkipBackup`:
+
+```powershell
+# Vista previa sin borrar nada
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-dev.ps1 -DryRun
+
+# Desinstalar conservando respaldo
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-dev.ps1
+```
+
 ---
 
 ## 4. Recarga en caliente (`Reload Max2Rhino`)
@@ -110,12 +121,12 @@ Tanto `Reload Max2Rhino` como `update-dev.ps1` lo detectan y avisan expresamente
    - `Export to Rhino`
    - `Reload Max2Rhino`
 4. Comprobar en **Scripting Listener** que no hay errores de carga del bundle ni de otros plugins.
-5. Abrir una escena de prueba, ejecutar `Export to Rhino` y verificar que el archivo `.max` original no se marca como modificado (`*`).
+5. Abrir una escena de prueba, ejecutar `Export to Rhino` (probar también **Vista previa**) y verificar que el archivo `.max` original no se marca como modificado (`*`).
 6. Editar un texto en un módulo `.py` (en modo `-DevLink` o tras `update-dev.ps1`), pulsar **`Reload Max2Rhino`** y comprobar que el cambio se refleja sin reiniciar Max.
 7. Comprobar que `%LOCALAPPDATA%\Max2Rhino\backups\` contiene la copia anterior tras una actualización y que `-Rollback` restaura sin tocar otros plugins.
 
 ---
 
 ## 6. Estado de verificación
-- **Verificado en Linux (`pytest -v`)**: estructura y esquema XML de `PackageContents.xml` (compatible con 3ds Max 2027), existencia de todos los `ComponentEntry`, contenido de `Max2Rhino.mcr` y `Max2Rhino_SetupMenu.ms`, invariantes de seguridad en `install-dev.ps1` / `update-dev.ps1` y funcionamiento real de `reload_max2rhino()` + detección explícita de reinicio requerido.
-- **Pendiente en Windows**: ejecución de `install-dev.ps1` y `update-dev.ps1` bajo PowerShell en Windows (no hay `pwsh` en esta VM Linux) y verificación en vivo de carga del bundle, menú `#cuiRegisterMenus` y recarga dentro de **3ds Max 2027**.
+- **Verificado en Linux (`pytest -v`) y CI**: estructura y esquema XML de `PackageContents.xml` (compatible con 3ds Max 2027), existencia de todos los `ComponentEntry`, contenido de `Max2Rhino.mcr` y `Max2Rhino_SetupMenu.ms`, invariantes de seguridad en `install-dev.ps1` / `update-dev.ps1` / `uninstall-dev.ps1` (incluido parseo y `-DryRun` en Windows CI) y funcionamiento real de `reload_max2rhino()` + detección explícita de reinicio requerido.
+- **Pendiente en Windows**: ejecución real de `install-dev.ps1`, `update-dev.ps1` y `uninstall-dev.ps1` con instalación completa y verificación en vivo de carga del bundle, menú `#cuiRegisterMenus` y recarga dentro de **3ds Max 2027**.

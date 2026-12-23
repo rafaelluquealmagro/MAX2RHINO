@@ -84,20 +84,36 @@ def _build_bitmap_assets(
     return tex_url
 
 
+def compute_vrmat_asset_urls(scene: SceneData) -> Dict[str, str]:
+    """Compute canonical unique `/SanitizedName` asset URLs for every exportable material in `scene`.
+
+    Shared between `write_vrmat_library` and `Rhino3dmWriter` so `Max2Rhino.VRayMatAssetUrl`
+    on `<Name>_VRAY.3dm` always matches the exact `<Asset url="/...">` inside `<Name>.vrmat`.
+    """
+    urls: Dict[str, str] = {}
+    used_counts: Dict[str, int] = {}
+    for mid, mat in scene.materials.items():
+        if mat.sub_materials:
+            continue
+        base_url = _sanitize_url_name(mat.name, mid)
+        count = used_counts.get(base_url, 0)
+        used_counts[base_url] = count + 1
+        final_name = base_url if count == 0 else f"{base_url}_{count + 1}"
+        urls[mid] = f"/{final_name}"
+    return urls
+
+
 def write_vrmat_library(scene: SceneData, output_vrmat_path: str | Path) -> Path:
     """Write `<Name>.vrmat` containing portable V-Ray material definitions with relative Textures/ paths."""
     root = ET.Element("vrmat")
-    used_urls: Dict[str, int] = {}
+    asset_urls = compute_vrmat_asset_urls(scene)
 
     for mid, mat in scene.materials.items():
         # Skip pure Multi/Sub-Object container materials; their leaf materials are exported.
-        if mat.sub_materials:
+        if mat.sub_materials or mid not in asset_urls:
             continue
 
-        base_url = _sanitize_url_name(mat.name, mid)
-        count = used_urls.get(base_url, 0)
-        used_urls[base_url] = count + 1
-        mat_url = base_url if count == 0 else f"{base_url}_{count + 1}"
+        mat_url = asset_urls[mid].lstrip("/")
 
         # Collect relative bitmap texture URLs by normalized V-Ray slot
         tex_urls: Dict[str, str] = {}

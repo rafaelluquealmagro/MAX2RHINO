@@ -11,9 +11,9 @@ jobs:
     name: Python tests & dual synthetic demo (Ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -31,17 +31,26 @@ jobs:
       - name: Build and relocation-verify dual synthetic 1000mm demo
         run: python scripts/build_synthetic_demo.py --output dist/synthetic_demo
 
+      - name: CLI smoke check (validate-dual)
+        run: |
+          python -m max2rhino version
+          python -m max2rhino validate-dual \
+            dist/synthetic_demo/Proyecto_1000mm.3dm \
+            dist/synthetic_demo/Proyecto_1000mm_VRAY.3dm \
+            --vrmat dist/synthetic_demo/Proyecto_1000mm.vrmat \
+            --units Millimeters
+
   validate-windows-scripts:
     name: Validate PowerShell scripts & ApplicationPlugins XML (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Parse-check PowerShell scripts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($script in @('scripts/install-dev.ps1', 'scripts/update-dev.ps1')) {
+          foreach ($script in @('scripts/install-dev.ps1', 'scripts/update-dev.ps1', 'scripts/uninstall-dev.ps1')) {
               $tokens = $null
               $errors = $null
               [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors) | Out-Null
@@ -52,8 +61,9 @@ jobs:
               Write-Host "OK: $script parsed cleanly."
           }
 
-      - name: Dry-run install-dev.ps1 validation
+      - name: Dry-run install-dev.ps1 and uninstall-dev.ps1 validation
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           ./scripts/install-dev.ps1 -RepoRoot (Get-Location).Path -InstallRoot "$env:TEMP\Max2RhinoCIPlugins" -DryRun
+          ./scripts/uninstall-dev.ps1 -InstallRoot "$env:TEMP\Max2RhinoCIPlugins" -DryRun

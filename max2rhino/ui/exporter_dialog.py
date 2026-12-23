@@ -13,9 +13,10 @@ from typing import Optional
 
 from max2rhino.core.schema import ExportOptions, ExportReport
 from max2rhino.pipeline import ExportPipeline
+from max2rhino.textures.manager import detect_udim_pattern
 from max2rhino.validation.reporter import render_markdown_report
 
-from .qt_compat import QtWidgets
+from .qt_compat import QtCore, QtGui, QtWidgets
 
 
 def _get_max_main_window() -> Optional[QtWidgets.QWidget]:
@@ -30,11 +31,17 @@ def _get_max_main_window() -> Optional[QtWidgets.QWidget]:
 class Max2RhinoDialog(QtWidgets.QDialog):
     """Main export window inside 3ds Max 2027."""
 
+    _SETTINGS_ORG = "MAX2RHINO"
+    _SETTINGS_APP = "ExporterDialog"
+
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent or _get_max_main_window())
         self.setWindowTitle("Max2Rhino — Export to Rhino (.3dm)")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
+        self._last_output_dir: Optional[str] = None
+        self._last_report_md_path: Optional[str] = None
         self._build_ui()
+        self._load_settings()
 
     def _build_ui(self) -> None:
         layout = QtWidgets.QVBoxLayout(self)
@@ -127,9 +134,18 @@ class Max2RhinoDialog(QtWidgets.QDialog):
 
         # Action buttons
         btn_row = QtWidgets.QHBoxLayout()
+        self.preflight_btn = QtWidgets.QPushButton("Vista previa")
+        self.preflight_btn.setMinimumHeight(36)
+        self.preflight_btn.setToolTip(
+            "Analiza la escena en modo solo lectura sin escribir archivos: "
+            "muestra conteo de objetos, materiales, texturas faltantes, mapas procedurales y secuencias UDIM."
+        )
+        self.preflight_btn.clicked.connect(self._on_preflight_clicked)
+
         self.export_btn = QtWidgets.QPushButton("Export to Rhino")
         self.export_btn.setMinimumHeight(36)
         self.export_btn.clicked.connect(self._on_export_clicked)
+
         self.reload_btn = QtWidgets.QPushButton("Reload Max2Rhino")
         self.reload_btn.setMinimumHeight(36)
         self.reload_btn.setToolTip(
@@ -137,9 +153,18 @@ class Max2RhinoDialog(QtWidgets.QDialog):
             "(avisa expresamente si algún cambio requiere reiniciar)."
         )
         self.reload_btn.clicked.connect(self._on_reload_clicked)
+
+        btn_row.addWidget(self.preflight_btn, 1)
         btn_row.addWidget(self.export_btn, 2)
         btn_row.addWidget(self.reload_btn, 1)
         layout.addLayout(btn_row)
+
+        # Progress bar (main-thread safe; no QThread calling pymxs)
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        layout.addWidget(self.progress_bar)
 
         # Status & report summary
         self.status_label = QtWidgets.QLabel("Listo.")
@@ -150,38 +175,21 @@ class Max2RhinoDialog(QtWidgets.QDialog):
         self.log_view.setMinimumHeight(180)
         layout.addWidget(self.log_view, 1)
 
-    def _browse_destination(self) -> None:
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            "Guardar archivo Rhino",
-            self.path_edit.text() or "Proyecto.3dm",
-            "Rhino 3D Models (*.3dm)",
-        )
-        if path:
-            if not path.lower().endswith(".3dm"):
-                path += ".3dm"
-            self.path_edit.setText(path)
+        # Quick-open footer buttons
+        footer_row = QtWidgets.QHBoxLayout()
+        footer_row.addStretch(1)
+        self.open_folder_btn = QtWidgets.QPushButton("Abrir carpeta")
+        self.open_folder_btn.setEnabled(False)
+        self.open_folder_btn.clicked.connect(self._open_output_folder)
+        self.open_report_btn = QtWidgets.QPushButton("Abrir informe")
+        self.open_report_btn.setEnabled(False)
+        self.open_report_btn.clicked.connect(self._open_report_file)
+        footer_row.addWidget(self.open_folder_btn)
+        footer_row.addWidget(self.open_report_btn)
+        layout.addLayout(footer_row)
 
-    def _on_reload_clicked(self) -> None:
-        import os
-
-        from max2rhino.dev_reload import format_reload_summary, reload_max2rhino
-
-        bundle_dir = os.environ.get("MAX2RHINO_BUNDLE_DIR")
-        result = reload_max2rhino(bundle_dir=bundle_dir, reopen_dialog=True)
-        summary = format_reload_summary(result)
-        if result.restart_required or result.failed_modules:
-            QtWidgets.QMessageBox.warning(None, "Reload Max2Rhino", summary)
-        else:
-            QtWidgets.QMessageBox.information(None, "Reload Max2Rhino", summary)
-
-    def _on_export_clicked(self) -> None:
-        dest = self.path_edit.text().strip()
-        if not dest:
-            QtWidgets.QMessageBox.warning(self, "Max2Rhino", "Seleccione primero una ruta de destino (.3dm).")
-            return
-
-        options = ExportOptions(
+    def _collect_options(self, dest: str) -> ExportOptions:
+        return ExportOptions(
             output_3dm_path=dest,
             selection_only=self.radio_sel.isChecked(),
             target_units=self.units_combo.currentData(),
@@ -197,14 +205,192 @@ class Max2RhinoDialog(QtWidgets.QDialog):
             write_report_files=True,
         )
 
-        self.export_btn.setEnabled(False)
+    def _load_settings(self) -> None:
+        try:
+            settings = QtCore.QSettings(self._SETTINGS_ORG, self._SETTINGS_APP)
+            last_path = settings.value("last_output_path", "")
+            if isinstance(last_path, str) and last_path:
+                self.path_edit.setText(last_path)
+            if settings.contains("selection_only"):
+                sel_only = str(settings.value("selection_only", "false")).lower() == "true"
+                self.radio_sel.setChecked(sel_only)
+                self.radio_full.setChecked(not sel_only)
+            checkbox_map = {
+                "dual_scenes": self.chk_dual_scenes,
+                "vrmat": self.chk_vrmat,
+                "preserve_polygons": self.chk_preserve_polygons,
+                "instances": self.chk_instances,
+                "multimat": self.chk_multimat,
+                "lights": self.chk_lights,
+                "cameras": self.chk_cameras,
+                "proxies": self.chk_proxies,
+                "vrscene": self.chk_vrscene,
+            }
+            for key, widget in checkbox_map.items():
+                if settings.contains(key):
+                    widget.setChecked(str(settings.value(key)).lower() == "true")
+            saved_units = settings.value("target_units", None)
+            if saved_units:
+                idx = self.units_combo.findData(saved_units)
+                if idx >= 0:
+                    self.units_combo.setCurrentIndex(idx)
+        except Exception:
+            pass
+
+    def _save_settings(self) -> None:
+        try:
+            settings = QtCore.QSettings(self._SETTINGS_ORG, self._SETTINGS_APP)
+            settings.setValue("last_output_path", self.path_edit.text().strip())
+            settings.setValue("selection_only", self.radio_sel.isChecked())
+            settings.setValue("target_units", self.units_combo.currentData() or "")
+            settings.setValue("dual_scenes", self.chk_dual_scenes.isChecked())
+            settings.setValue("vrmat", self.chk_vrmat.isChecked())
+            settings.setValue("preserve_polygons", self.chk_preserve_polygons.isChecked())
+            settings.setValue("instances", self.chk_instances.isChecked())
+            settings.setValue("multimat", self.chk_multimat.isChecked())
+            settings.setValue("lights", self.chk_lights.isChecked())
+            settings.setValue("cameras", self.chk_cameras.isChecked())
+            settings.setValue("proxies", self.chk_proxies.isChecked())
+            settings.setValue("vrscene", self.chk_vrscene.isChecked())
+        except Exception:
+            pass
+
+    def _browse_destination(self) -> None:
+        start = self.path_edit.text().strip() or "Proyecto.3dm"
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Guardar archivo Rhino",
+            start,
+            "Rhino 3D Models (*.3dm)",
+        )
+        if path:
+            if not path.lower().endswith(".3dm"):
+                path += ".3dm"
+            self.path_edit.setText(path)
+            self._save_settings()
+
+    def _open_path_with_os(self, target: Optional[str]) -> None:
+        if not target:
+            return
+        try:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(target))
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Max2Rhino", f"No se pudo abrir '{target}': {exc}")
+
+    def _open_output_folder(self) -> None:
+        self._open_path_with_os(self._last_output_dir)
+
+    def _open_report_file(self) -> None:
+        self._open_path_with_os(self._last_report_md_path)
+
+    def _set_busy(self, busy: bool) -> None:
+        self.export_btn.setEnabled(not busy)
+        self.preflight_btn.setEnabled(not busy)
+        self.reload_btn.setEnabled(not busy)
+
+    def _on_reload_clicked(self) -> None:
+        import os
+
+        from max2rhino.dev_reload import format_reload_summary, reload_max2rhino
+
+        bundle_dir = os.environ.get("MAX2RHINO_BUNDLE_DIR")
+        result = reload_max2rhino(bundle_dir=bundle_dir, reopen_dialog=True)
+        summary = format_reload_summary(result)
+        if result.restart_required or result.failed_modules:
+            QtWidgets.QMessageBox.warning(None, "Reload Max2Rhino", summary)
+        else:
+            QtWidgets.QMessageBox.information(None, "Reload Max2Rhino", summary)
+
+    def _on_preflight_clicked(self) -> None:
+        """Analyze the active 3ds Max scene read-only without writing any output files."""
+        dest = self.path_edit.text().strip() or "Proyecto.3dm"
+        options = self._collect_options(dest)
+        self._save_settings()
+        self._set_busy(True)
+        self.progress_bar.setValue(10)
+        self.status_label.setText("Analizando escena en modo solo lectura (vista previa)...")
+        QtWidgets.QApplication.processEvents()
+        try:
+            from max2rhino.extraction.max_extractor import MaxSceneExtractor
+
+            scene = MaxSceneExtractor().extract(options)
+            self.progress_bar.setValue(80)
+            missing: list[str] = []
+            procedural: list[str] = []
+            udims: list[str] = []
+            for mat in scene.materials.values():
+                for tex in mat.textures:
+                    if tex.is_procedural:
+                        procedural.append(f"{mat.name}.{tex.slot} ({tex.procedural_type or 'procedural'})")
+                    elif tex.source_path:
+                        if detect_udim_pattern(tex.source_path) is not None:
+                            udims.append(f"{mat.name}.{tex.slot}: {Path(tex.source_path).name}")
+                        elif not Path(tex.source_path).is_file():
+                            missing.append(f"{mat.name}.{tex.slot}: {tex.source_path}")
+
+            lines = [
+                "# Vista previa (solo lectura — no se escribió ningún archivo)",
+                "",
+                f"- **Escena origen**: `{scene.source_file or '(sin guardar)'}` ({scene.source_units})",
+                f"- **Capas**: {len(scene.layers)} | **Grupos**: {len(scene.groups)}",
+                f"- **Objetos**: {len(scene.objects)} | **Instancias (Bloques)**: {len(scene.instance_defs)}",
+                f"- **Materiales**: {len(scene.materials)} | **Luces**: {len(scene.lights)} | **Cámaras**: {len(scene.cameras)}",
+                f"- **Texturas faltantes**: {len(missing)}",
+                f"- **Mapas procedurales**: {len(procedural)}",
+                f"- **Texturas UDIM detectadas**: {len(udims)}",
+            ]
+            if missing:
+                lines.extend(["", "## Texturas faltantes"] + [f"- `{m}`" for m in missing])
+            if procedural:
+                lines.extend(["", "## Mapas procedurales"] + [f"- {p}" for p in procedural])
+            if udims:
+                lines.extend(["", "## Texturas UDIM"] + [f"- `{u}`" for u in udims])
+
+            self.log_view.setPlainText("\n".join(lines))
+            self.progress_bar.setValue(100)
+            self.status_label.setText(
+                f"Vista previa lista: {len(scene.objects)} objeto(s), {len(scene.materials)} material(es), "
+                f"{len(missing)} faltante(s), {len(procedural)} procedural(es), {len(udims)} UDIM."
+            )
+        except Exception as exc:
+            self.progress_bar.setValue(0)
+            self.status_label.setText("Error durante la vista previa.")
+            self.log_view.setPlainText(f"ERROR:\n{exc}")
+            QtWidgets.QMessageBox.critical(self, "Max2Rhino — Vista previa", str(exc))
+        finally:
+            self._set_busy(False)
+
+    def _on_export_clicked(self) -> None:
+        dest = self.path_edit.text().strip()
+        if not dest:
+            QtWidgets.QMessageBox.warning(self, "Max2Rhino", "Seleccione primero una ruta de destino (.3dm).")
+            return
+
+        options = self._collect_options(dest)
+        self._save_settings()
+        self._set_busy(True)
+        self.open_folder_btn.setEnabled(False)
+        self.open_report_btn.setEnabled(False)
+        self.progress_bar.setValue(15)
         self.status_label.setText("Exportando escena (sin modificar el archivo .max)...")
         QtWidgets.QApplication.processEvents()
         try:
             pipeline = ExportPipeline()
+            self.progress_bar.setValue(40)
+            QtWidgets.QApplication.processEvents()
             report: ExportReport = pipeline.run(options)
+            self.progress_bar.setValue(95)
             summary = render_markdown_report(report)
             self.log_view.setPlainText(summary)
+
+            out_dir = str(Path(report.output_3dm_path).parent)
+            self._last_output_dir = out_dir
+            report_md = Path(report.output_3dm_path).with_suffix(".report.md")
+            self._last_report_md_path = str(report_md) if report_md.is_file() else None
+            self.open_folder_btn.setEnabled(Path(out_dir).is_dir())
+            self.open_report_btn.setEnabled(bool(self._last_report_md_path))
+
+            self.progress_bar.setValue(100 if report.success else 0)
             if report.success:
                 pair_info = (
                     f" + {Path(report.output_vray_3dm_path).name}"
@@ -218,11 +404,12 @@ class Max2RhinoDialog(QtWidgets.QDialog):
             else:
                 self.status_label.setText("Exportación completada con errores. Revise el informe.")
         except Exception as exc:
+            self.progress_bar.setValue(0)
             self.status_label.setText("Error durante la exportación.")
             self.log_view.setPlainText(f"ERROR:\n{exc}")
             QtWidgets.QMessageBox.critical(self, "Max2Rhino — Error", str(exc))
         finally:
-            self.export_btn.setEnabled(True)
+            self._set_busy(False)
 
 
 _DIALOG_REF: Optional[Max2RhinoDialog] = None

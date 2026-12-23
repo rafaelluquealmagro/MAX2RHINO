@@ -6,7 +6,7 @@ Original V-Ray parameters are also preserved losslessly in Rhino Material UserSt
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 from .schema import ColorRGBA, IssueSeverity, MaterialData, TextureRef
@@ -117,7 +117,11 @@ def classify_archetype(mat: MaterialData, roughness: float) -> str:
     return "generic"
 
 
-def map_material_to_pbr(mat: MaterialData) -> MappedMaterial:
+def map_material_to_pbr(
+    mat: MaterialData,
+    *,
+    prefer_inverted_roughness: bool = True,
+) -> MappedMaterial:
     """Convert a MaterialData IR instance into Rhino PhysicallyBased parameters."""
     roughness = compute_roughness(mat)
     archetype = classify_archetype(mat, roughness)
@@ -240,20 +244,31 @@ def map_material_to_pbr(mat: MaterialData) -> MappedMaterial:
         elif target_slot in ("roughness", "metallic", "transparency", "bump", "ao", "displacement", "opacity_ior"):
             tex.treat_as_linear = True
 
-        # Warn if glossiness bitmap is mapped directly into PBR roughness slot (inversion needed in Rhino/V-Ray)
+        # For glossiness maps when use_roughness is False, bind the inverted copy for native PBR
+        # without mutating the original TextureRef (so _VRAY.3dm and .vrmat keep the original bitmap).
+        tex_to_bind = tex
         if tex.slot.lower() in ("glossiness", "reflection_glossiness") and not mat.use_roughness:
-            mapped.notes.append(
-                (
-                    "GLOSSINESS_MAP_INVERSION_NOTE",
-                    IssueSeverity.WARNING,
-                    f"La textura de glossiness '{tex.relative_path}' en '{mat.name}' se enlazó al slot PBR Roughness; revise si requiere inversión (1 - glossiness) en el visor nativo de Rhino.",
+            inv_rel = tex.extra.get("native_roughness_relative_path")
+            if prefer_inverted_roughness and inv_rel:
+                tex_to_bind = replace(
+                    tex,
+                    slot="roughness",
+                    relative_path=str(inv_rel),
+                    treat_as_linear=True,
                 )
-            )
+            elif prefer_inverted_roughness:
+                mapped.notes.append(
+                    (
+                        "GLOSSINESS_MAP_INVERSION_NOTE",
+                        IssueSeverity.WARNING,
+                        f"La textura de glossiness '{tex.relative_path}' en '{mat.name}' se enlazó al slot PBR Roughness; revise si requiere inversión (1 - glossiness) en el visor nativo de Rhino.",
+                    )
+                )
 
         # Prefer explicit normal map over bump if both exist on the same slot.
-        if target_slot in mapped.pbr_textures and mapped.pbr_textures[target_slot].is_normal_map and not tex.is_normal_map:
+        if target_slot in mapped.pbr_textures and mapped.pbr_textures[target_slot].is_normal_map and not tex_to_bind.is_normal_map:
             continue
-        mapped.pbr_textures[target_slot] = tex
+        mapped.pbr_textures[target_slot] = tex_to_bind
 
     if mat.two_sided:
         mapped.notes.append(

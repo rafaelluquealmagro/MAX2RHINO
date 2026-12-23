@@ -21,6 +21,7 @@ from typing import Dict, List, Optional, Tuple
 
 import rhino3dm as r3d
 
+from max2rhino.conversion.vrmat_writer import compute_vrmat_asset_urls
 from max2rhino.core.material_mapper import map_material_to_pbr
 from max2rhino.core.schema import (
     ExportOptions,
@@ -457,7 +458,7 @@ class Rhino3dmWriter:
             ensure_layer(ldata.id)
 
         if not f.Layers:
-            f.Layers.AddDefaultLayer()
+            f.Layers.AddDefaultLayer("Default", (0, 0, 0, 255))
         return id_to_index
 
     def _write_groups(self, f: r3d.File3dm, scene: SceneData) -> Dict[str, int]:
@@ -483,11 +484,15 @@ class Rhino3dmWriter:
         record_issues: bool = True,
     ) -> Dict[str, int]:
         id_to_index: Dict[str, int] = {}
+        asset_urls = compute_vrmat_asset_urls(scene) if (material_mode == "vray" and vrmat_filename) else {}
         for mid, mat_data in scene.materials.items():
             # Multi/Sub-Object containers themselves do not become a single Rhino material.
             if mat_data.sub_materials:
                 continue
-            mapped = map_material_to_pbr(mat_data)
+            mapped = map_material_to_pbr(
+                mat_data,
+                prefer_inverted_roughness=(material_mode == "native"),
+            )
             rm = r3d.Material()
             rm.Name = mat_data.name
             rm.ToPhysicallyBased()
@@ -524,7 +529,7 @@ class Rhino3dmWriter:
             rm.SetUserString("Max2Rhino.MaterialMode", "vray_variant" if material_mode == "vray" else "native_pbr")
             if material_mode == "vray" and vrmat_filename:
                 rm.SetUserString("Max2Rhino.VRayMatLibraryRef", vrmat_filename)
-                rm.SetUserString("Max2Rhino.VRayMatAssetUrl", f"/{mat_data.name}")
+                rm.SetUserString("Max2Rhino.VRayMatAssetUrl", asset_urls.get(mid, f"/{mat_data.name}"))
             snapshot = {
                 "name": mat_data.name,
                 "source_class": mat_data.source_class,

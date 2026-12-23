@@ -35,7 +35,11 @@ from max2rhino.core.schema import (
 from max2rhino.core.units import normalize_unit_name
 
 from .base import SceneExtractor
-from .polygon_utils import reconstruct_quads_from_triangles
+from .polygon_utils import (
+    compute_normals_from_smoothing_groups,
+    expand_uv_seams,
+    reconstruct_quads_from_triangles,
+)
 
 # Known procedural texture classes that cannot be copied as flat bitmap files.
 _PROCEDURAL_MAP_CLASSES = frozenset(
@@ -458,9 +462,15 @@ class MaxSceneExtractor(SceneExtractor):
 
             faces: List[Tuple[int, ...]] = []
             mat_ids: List[int] = []
+            smoothing_groups: List[int] = []
             has_uv = bool(rt.polyop.getMapSupport(node, 1))
-            uvs: List[Tuple[float, float]] = [(0.0, 0.0)] * num_verts
-            uv_assigned = [False] * num_verts
+            uv_coords: List[Tuple[float, float]] = []
+            face_uv_indices: List[Tuple[int, ...]] = []
+            if has_uv:
+                num_tverts = int(rt.polyop.getNumMapVerts(node, 1))
+                for ti in range(1, num_tverts + 1):
+                    tv = rt.polyop.getMapVert(node, 1, ti)
+                    uv_coords.append((float(tv.x), float(tv.y)))
             ngon_count = 0
 
             for fi in range(1, num_faces + 1):
@@ -471,19 +481,35 @@ class MaxSceneExtractor(SceneExtractor):
                     ngon_count += 1
                 faces.append(tuple(fverts))
                 mat_ids.append(int(rt.polyop.getFaceMatID(node, fi)))
+                raw_sg = rt.polyop.getFaceSmoothGroup(node, fi)
+                smoothing_groups.append(int(raw_sg) & 0xFFFFFFFF if raw_sg is not None else 0)
                 if has_uv:
-                    tfverts = [int(t) for t in list(rt.polyop.getMapFace(node, 1, fi))]
-                    for v_idx, t_idx in zip(fverts, tfverts):
-                        if 0 <= v_idx < num_verts and not uv_assigned[v_idx]:
-                            tv = rt.polyop.getMapVert(node, 1, t_idx)
-                            uvs[v_idx] = (float(tv.x), float(tv.y))
-                            uv_assigned[v_idx] = True
+                    tfverts = [int(t) - 1 for t in list(rt.polyop.getMapFace(node, 1, fi))]
+                    face_uv_indices.append(tuple(tfverts))
 
-            # Compute smooth normals on the Rhino side if polyop doesn't expose explicit vertex normals directly
+            # 1. Compute crisp/smooth normals from 3ds Max smoothing groups (splits hard edges)
+            vertices, faces, normals, sg_uv_faces = compute_normals_from_smoothing_groups(
+                vertices,
+                faces,
+                smoothing_groups,
+                face_uv_indices if has_uv else None,
+            )
+
+            # 2. Split vertices strictly along UV seams while keeping exact polygon arity & normals
+            uvs: List[Tuple[float, float]] = []
+            if has_uv and sg_uv_faces:
+                vertices, faces, uvs, normals = expand_uv_seams(
+                    vertices,
+                    faces,
+                    sg_uv_faces,
+                    uv_coords,
+                    normals=normals,
+                )
+
             return MeshData(
                 vertices=vertices,
                 faces=faces,
-                normals=[],
+                normals=normals,
                 uvs=uvs if has_uv else [],
                 material_ids=mat_ids,
                 uv_channel_count=1 if has_uv else 0,
@@ -532,8 +558,13 @@ class MaxSceneExtractor(SceneExtractor):
             hidden_edges: List[Tuple[bool, bool, bool]] = []
             tri_mat_ids: List[int] = []
             has_uv = bool(rt.meshop.getMapSupport(mesh_obj, 1))
-            uvs: List[Tuple[float, float]] = [(0.0, 0.0)] * num_verts
-            uv_assigned = [False] * num_verts
+            uv_coords: List[Tuple[float, float]] = []
+            face_uv_indices: List[Tuple[int, ...]] = []
+            if has_uv:
+                num_tverts = int(rt.meshop.getNumMapVerts(mesh_obj, 1))
+                for ti in range(1, num_tverts + 1):
+                    tv = rt.meshop.getMapVert(mesh_obj, 1, ti)
+                    uv_coords.append((float(tv.x), float(tv.y)))
 
             for fi in range(1, num_faces + 1):
                 f = rt.getFace(mesh_obj, fi)
@@ -550,16 +581,25 @@ class MaxSceneExtractor(SceneExtractor):
                     )
                 if has_uv:
                     tf = rt.meshop.getMapFace(mesh_obj, 1, fi)
-                    for v_idx, t_idx in ((v0, int(tf.x)), (v1, int(tf.y)), (v2, int(tf.z))):
-                        if not uv_assigned[v_idx]:
-                            tv = rt.meshop.getMapVert(mesh_obj, 1, t_idx)
-                            uvs[v_idx] = (float(tv.x), float(tv.y))
-                            uv_assigned[v_idx] = True
+                    face_uv_indices.append((int(tf.x) - 1, int(tf.y) - 1, int(tf.z) - 1))
+
+            # Split UV seams BEFORE reconstructing quads so seams are never merged across islands.
+            uvs: List[Tuple[float, float]] = []
+            tri_faces: List[Tuple[int, ...]] = [tuple(t) for t in tris]
+            if has_uv and uv_coords:
+                vertices, tri_faces, uvs, normals = expand_uv_seams(
+                    vertices,
+                    tri_faces,
+                    face_uv_indices,
+                    uv_coords,
+                    normals=normals,
+                )
 
             if preserve_polygons:
-                faces, mat_ids = reconstruct_quads_from_triangles(tris, hidden_edges, tri_mat_ids)
+                split_tris = [(f[0], f[1], f[2]) for f in tri_faces]
+                faces, mat_ids = reconstruct_quads_from_triangles(split_tris, hidden_edges, tri_mat_ids)
             else:
-                faces, mat_ids = [tuple(t) for t in tris], tri_mat_ids
+                faces, mat_ids = tri_faces, tri_mat_ids
 
             return MeshData(
                 vertices=vertices,

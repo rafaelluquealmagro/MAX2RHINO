@@ -98,6 +98,18 @@ def test_powershell_scripts_enforce_safety_invariants() -> None:
     assert "-ConfirmReviewed" in update_ps
     assert "REINICIO DE 3DS MAX 2027 NECESARIO" in update_ps
 
+    uninstall_ps = (REPO_ROOT / "scripts" / "uninstall-dev.ps1").read_text(encoding="utf-8")
+    hardcoded_uninstall = [
+        m.group(0)
+        for m in re.finditer(r"[A-Za-z]:\\[^'\"]*", uninstall_ps)
+        if "Program Files\\Autodesk" not in m.group(0)
+    ]
+    assert hardcoded_uninstall == [], f"Unexpected hardcoded local paths in uninstall-dev.ps1: {hardcoded_uninstall}"
+    assert "Max2Rhino.bundle" in uninstall_ps
+    assert "Split-Path -Leaf" in uninstall_ps
+    assert "DryRun" in uninstall_ps
+    assert "SkipBackup" in uninstall_ps
+
 
 def test_dev_reload_reloads_python_and_detects_restart_required(tmp_path: Path) -> None:
     # Copy bundle into an isolated temp dir so we can safely mutate restart-sensitive files
