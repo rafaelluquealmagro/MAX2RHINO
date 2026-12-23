@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-linux:
+    name: Python tests & dual synthetic demo (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Compile-check Python modules
+        run: python -m compileall -q max2rhino scripts tests packaging/Max2Rhino.bundle/Contents/python
+
+      - name: Run pytest suite
+        run: pytest -v
+
+      - name: Build and relocation-verify dual synthetic 1000mm demo
+        run: python scripts/build_synthetic_demo.py --output dist/synthetic_demo
+
+  validate-windows-scripts:
+    name: Validate PowerShell scripts & ApplicationPlugins XML (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse-check PowerShell scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @('scripts/install-dev.ps1', 'scripts/update-dev.ps1')) {
+              $tokens = $null
+              $errors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script), [ref]$tokens, [ref]$errors) | Out-Null
+              if ($errors -and $errors.Count -gt 0) {
+                  $errors | ForEach-Object { Write-Error "${script}: $($_.Message)" }
+                  exit 1
+              }
+              Write-Host "OK: $script parsed cleanly."
+          }
+
+      - name: Dry-run install-dev.ps1 validation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/install-dev.ps1 -RepoRoot (Get-Location).Path -InstallRoot "$env:TEMP\Max2RhinoCIPlugins" -DryRun

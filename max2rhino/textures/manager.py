@@ -1,0 +1,293 @@
+"""Portable texture collector for Max2Rhino.
+
+Rules:
+- Copy all referenced bitmap textures (including indirect maps from nested/blend/multi-sub materials)
+  into `<export_dir>/Textures/` preserving original bytes and resolution.
+- Deduplicate identical files by SHA-256 content hash.
+- Resolve filename collisions for different file contents without overwriting.
+- Rewrite references to portable relative paths (`Textures/<filename>`).
+- Record missing files and unconvertible procedural maps explicitly in ExportReport.
+- Never modify source files.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+from max2rhino.core.schema import ExportReport, IssueSeverity, MaterialData, SceneData, TextureRef
+
+_INVALID_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def compute_sha256(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute SHA-256 digest of a file without loading it fully into memory."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sanitize_filename(filename: str) -> str:
+    stem, ext = os.path.splitext(filename)
+    stem = _INVALID_CHARS_RE.sub("_", stem).strip(" .") or "texture"
+    ext = _INVALID_CHARS_RE.sub("_", ext)
+    return f"{stem}{ext}"
+
+
+def _unique_candidate_name(
+    desired_name: str,
+    used_names_lower: Set[str],
+    content_hash: str,
+) -> Tuple[str, bool]:
+    """Return a collision-free filename and whether renaming occurred."""
+    sanitized = _sanitize_filename(desired_name)
+    if sanitized.lower() not in used_names_lower:
+        return sanitized, False
+    stem, ext = os.path.splitext(sanitized)
+    short_hash = content_hash[:8]
+    # Try readable numeric suffix first: texture_2.png, texture_3.png, ...
+    counter = 2
+    while counter < 10000:
+        candidate = f"{stem}_{counter}{ext}"
+        if candidate.lower() not in used_names_lower:
+            return candidate, True
+        counter += 1
+    candidate = f"{stem}_{short_hash}{ext}"
+    return candidate, True
+
+
+class TextureManager:
+    """Collects and deduplicates textures into `<export_dir>/<folder_name>`."""
+
+    def __init__(self, export_dir: str | Path, folder_name: str = "Textures") -> None:
+        self.export_dir = Path(export_dir)
+        self.folder_name = folder_name
+        self.textures_dir = self.export_dir / folder_name
+        # SHA-256 -> relative POSIX path ("Textures/name.png")
+        self._hash_to_rel: Dict[str, str] = {}
+        # Lowercase filename -> SHA-256 (case-insensitive collision safety for Windows/Rhino)
+        self._name_lower_to_hash: Dict[str, str] = {}
+        # Normalized absolute source path -> (relative_path, sha256)
+        self._source_to_entry: Dict[str, Tuple[str, str]] = {}
+        self._used_names_lower: Set[str] = set()
+
+    def ensure_dir(self) -> Path:
+        self.textures_dir.mkdir(parents=True, exist_ok=True)
+        return self.textures_dir
+
+    def collect_for_scene(self, scene: SceneData, report: ExportReport) -> None:
+        """Process all textures referenced directly or indirectly in the scene."""
+        self.ensure_dir()
+
+        # Walk all materials (including Multi/Sub-Object children and Blend/nested graphs)
+        for mat in scene.materials.values():
+            self._collect_material_textures(mat, scene.materials, report, visited=set())
+
+        # Also collect external lighting assets (dome HDRIs, IES profiles)
+        for light in scene.lights:
+            if light.dome_texture_path:
+                rel = self._copy_asset(
+                    source_path=light.dome_texture_path,
+                    report=report,
+                    material_name=None,
+                    object_name=light.name,
+                    asset_kind="dome_texture",
+                )
+                if rel:
+                    light.raw_params["relative_dome_texture_path"] = rel
+            if light.ies_path:
+                rel = self._copy_asset(
+                    source_path=light.ies_path,
+                    report=report,
+                    material_name=None,
+                    object_name=light.name,
+                    asset_kind="ies_profile",
+                )
+                if rel:
+                    light.raw_params["relative_ies_path"] = rel
+
+    def _collect_material_textures(
+        self,
+        mat: MaterialData,
+        all_materials: Dict[str, MaterialData],
+        report: ExportReport,
+        visited: Set[str],
+    ) -> None:
+        if mat.id in visited:
+            return
+        visited.add(mat.id)
+
+        for tex in mat.textures:
+            self._process_texture_ref(tex, mat.name, report)
+
+        # Follow sub-materials and nested materials so indirect textures are never missed.
+        for sub_id in mat.sub_materials.values():
+            sub_mat = all_materials.get(sub_id)
+            if sub_mat is not None:
+                self._collect_material_textures(sub_mat, all_materials, report, visited)
+        for nested_id in mat.nested_material_ids:
+            nested_mat = all_materials.get(nested_id)
+            if nested_mat is not None:
+                self._collect_material_textures(nested_mat, all_materials, report, visited)
+
+    def _process_texture_ref(
+        self,
+        tex: TextureRef,
+        material_name: str,
+        report: ExportReport,
+    ) -> None:
+        if tex.is_procedural:
+            entry = {
+                "material_name": material_name,
+                "slot": tex.slot,
+                "procedural_type": tex.procedural_type or "UnknownProcedural",
+                "indirect_chain": list(tex.indirect_chain),
+            }
+            if entry not in report.procedural_maps:
+                report.procedural_maps.append(entry)
+                report.add_issue(
+                    code="PROCEDURAL_MAP_UNCONVERTED",
+                    severity=IssueSeverity.WARNING,
+                    message=(
+                        f"Mapa procedural '{tex.procedural_type or 'desconocido'}' en slot "
+                        f"'{tex.slot}' del material '{material_name}' no puede copiarse como bitmap."
+                    ),
+                    material_name=material_name,
+                    suggestion=(
+                        "Convierta (bake) el mapa procedural a bitmap en 3ds Max o use el modo .vrscene "
+                        "acompañante en V-Ray for Rhino."
+                    ),
+                )
+            return
+
+        if not tex.source_path:
+            tex.exists = False
+            report.add_issue(
+                code="TEXTURE_EMPTY_PATH",
+                severity=IssueSeverity.WARNING,
+                message=f"Referencia de textura vacía en slot '{tex.slot}' del material '{material_name}'.",
+                material_name=material_name,
+            )
+            return
+
+        rel = self._copy_asset(
+            source_path=tex.source_path,
+            report=report,
+            material_name=material_name,
+            object_name=None,
+            asset_kind="texture",
+            tex_ref=tex,
+        )
+        if rel:
+            tex.relative_path = rel
+            tex.exists = True
+        else:
+            tex.exists = False
+
+    def _copy_asset(
+        self,
+        source_path: str,
+        report: ExportReport,
+        material_name: Optional[str],
+        object_name: Optional[str],
+        asset_kind: str = "texture",
+        tex_ref: Optional[TextureRef] = None,
+    ) -> Optional[str]:
+        norm_source = os.path.normpath(os.path.abspath(source_path))
+        src = Path(source_path)
+
+        # Already processed exact source path
+        if norm_source in self._source_to_entry:
+            rel, digest = self._source_to_entry[norm_source]
+            if tex_ref is not None:
+                tex_ref.sha256 = digest
+            return rel
+
+        if not src.is_file():
+            if source_path not in report.missing_textures:
+                report.missing_textures.append(source_path)
+            report.add_issue(
+                code="TEXTURE_FILE_MISSING",
+                severity=IssueSeverity.ERROR,
+                message=(
+                    f"Archivo de {asset_kind} faltante: '{source_path}'"
+                    + (f" (material '{material_name}')." if material_name else f" (objeto '{object_name}').")
+                ),
+                material_name=material_name,
+                object_name=object_name,
+                asset_path=source_path,
+                suggestion="Verifique la ruta original o relinkee el recurso con Asset Tracking en 3ds Max antes de exportar.",
+            )
+            return None
+
+        digest = compute_sha256(src)
+        if tex_ref is not None:
+            tex_ref.sha256 = digest
+
+        # Deduplicate identical binary content
+        if digest in self._hash_to_rel:
+            existing_rel = self._hash_to_rel[digest]
+            self._source_to_entry[norm_source] = (existing_rel, digest)
+            report.copied_textures[source_path] = existing_rel
+            report.deduplicated_textures.append(
+                {
+                    "source_path": source_path,
+                    "reused_relative_path": existing_rel,
+                    "sha256": digest,
+                }
+            )
+            report.add_issue(
+                code="TEXTURE_DEDUPLICATED",
+                severity=IssueSeverity.INFO,
+                message=f"Textura idéntica deduplicada: '{src.name}' -> '{existing_rel}' (mismo SHA-256).",
+                material_name=material_name,
+                object_name=object_name,
+                asset_path=source_path,
+            )
+            return existing_rel
+
+        # Resolve filename collisions for DIFFERENT contents without overwriting
+        dest_name, renamed = _unique_candidate_name(src.name, self._used_names_lower, digest)
+        dest_path = self.textures_dir / dest_name
+        shutil.copy2(src, dest_path)
+
+        rel_path = f"{self.folder_name}/{dest_name}"
+        self._hash_to_rel[digest] = rel_path
+        self._name_lower_to_hash[dest_name.lower()] = digest
+        self._used_names_lower.add(dest_name.lower())
+        self._source_to_entry[norm_source] = (rel_path, digest)
+        report.copied_textures[source_path] = rel_path
+
+        if renamed:
+            if tex_ref is not None:
+                tex_ref.collision_renamed = True
+            report.collisions_resolved.append(
+                {
+                    "source_path": source_path,
+                    "original_name": src.name,
+                    "resolved_relative_path": rel_path,
+                    "sha256": digest,
+                }
+            )
+            report.add_issue(
+                code="TEXTURE_NAME_COLLISION_RESOLVED",
+                severity=IssueSeverity.WARNING,
+                message=(
+                    f"Colisión de nombre resuelta sin sobrescribir: '{src.name}' "
+                    f"(contenido distinto) copiado como '{rel_path}'."
+                ),
+                material_name=material_name,
+                object_name=object_name,
+                asset_path=source_path,
+            )
+
+        return rel_path

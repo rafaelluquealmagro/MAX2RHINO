@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ApplicationPackage
+    SchemaVersion="1.0"
+    AutodeskProduct="3ds Max"
+    ProductType="Application"
+    Name="Max2Rhino"
+    Description="Open-source non-destructive exporter from 3ds Max 2027 (V-Ray 7) to editable Rhinoceros 8 (.3dm) scenes with portable Textures packaging."
+    AppVersion="0.1.0"
+    Author="MAX2RHINO Contributors"
+    HelpFile="https://github.com/rafaelluquealmagro/MAX2RHINO"
+    ProductCode="{82D91D52-636F-4DED-B181-67E1E1E36868}"
+    UpgradeCode="{75BC072B-5E15-4A9C-BF78-99C9D764F821}">
+    <CompanyDetails
+        Name="MAX2RHINO (MIT License)"
+        Url="https://github.com/rafaelluquealmagro/MAX2RHINO" />
+    <RuntimeRequirements
+        OS="Win64"
+        Platform="3ds Max"
+        SeriesMin="2027"
+        SeriesMax="2027" />
+    <Components Description="macroscripts parts">
+        <RuntimeRequirements
+            OS="Win64"
+            Platform="3ds Max"
+            SeriesMin="2027"
+            SeriesMax="2027" />
+        <ComponentEntry
+            AppName="Max2Rhino"
+            Version="0.1.0"
+            ModuleName="./Contents/macroscripts/Max2Rhino.mcr"
+            AppDescription="Max2Rhino Export and Reload macroScripts" />
+    </Components>
+    <Components Description="post-start-up scripts parts">
+        <RuntimeRequirements
+            OS="Win64"
+            Platform="3ds Max"
+            SeriesMin="2027"
+            SeriesMax="2027" />
+        <ComponentEntry
+            AppName="Max2RhinoMenu"
+            Version="0.1.0"
+            ModuleName="./Contents/Post-Start-Up_Scripts/Max2Rhino_SetupMenu.ms"
+            AppDescription="Registers Max2Rhino menu entries via CuiMenuManager (3ds Max 2027)" />
+    </Components>
+</ApplicationPackage>
