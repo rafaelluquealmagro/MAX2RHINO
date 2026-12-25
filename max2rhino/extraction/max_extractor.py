@@ -130,10 +130,53 @@ def get_node_instances(rt: Any, node: Any, byref_fn: Any) -> List[Any]:
     and the call returns `(count, instances)`.
     """
     result = rt.InstanceMgr.GetInstances(node, byref_fn(None))
+    if result is None:
+        return []
     if isinstance(result, tuple) and len(result) == 2:
-        _count, instances = result
-        return list(instances) if instances is not None else []
-    return list(result) if result is not None else []
+        count, instances = result
+        if instances is None or isinstance(instances, (str, bytes)):
+            return []
+        try:
+            items = list(instances)
+        except TypeError:
+            return []
+        if isinstance(count, int) and not isinstance(count, bool) and count <= 0 and not items:
+            return []
+        return items
+    if isinstance(result, (str, bytes)):
+        return []
+    try:
+        return list(result)
+    except TypeError:
+        return []
+
+
+def _node_modifier_signature(rt: Any, node: Any) -> Tuple[Tuple[str, bool, int], ...]:
+    """Return a deterministic signature for a node's modifier stack (read-only)."""
+    mods = _safe_getattr(node, "modifiers", None)
+    if mods is None:
+        return ()
+    mod_list: List[Any]
+    try:
+        mod_list = list(mods)
+    except TypeError:
+        count = _safe_getattr(mods, "count", None)
+        if count is None:
+            return ()
+        try:
+            mod_list = [mods[i] for i in range(int(count))]
+        except Exception:
+            return ()
+    sig: List[Tuple[str, bool, int]] = []
+    for mod in mod_list:
+        mod_cls = str(rt.classOf(mod)) if hasattr(rt, "classOf") else type(mod).__name__
+        enabled = bool(_safe_getattr(mod, "enabled", True))
+        try:
+            mod_handle = int(rt.getHandleByAnim(mod)) if hasattr(rt, "getHandleByAnim") else 0
+        except Exception:
+            mod_handle = 0
+        sig.append((mod_cls, enabled, mod_handle))
+    return tuple(sig)
 
 
 class MaxSceneExtractor(SceneExtractor):
@@ -153,7 +196,8 @@ class MaxSceneExtractor(SceneExtractor):
         self._layers: Dict[str, LayerData] = {}
         self._groups: Dict[str, GroupData] = {}
         self._instance_defs: Dict[str, InstanceDef] = {}
-        self._baseobj_to_idef: Dict[int, str] = {}
+        self._baseobj_to_idef: Dict[Any, str] = {}
+        self._baseobj_variant_counts: Dict[int, int] = {}
         self._issues: List[ExportIssue] = []
 
     def extract(
@@ -396,7 +440,7 @@ class MaxSceneExtractor(SceneExtractor):
                 user_metadata={"Max2Rhino.MaxClass": cls_name},
             )
 
-        # Instance detection via shared baseObject handle
+        # Instance detection via shared baseObject handle + modifier/material variant key
         base_obj = _safe_getattr(node, "baseObject")
         base_handle = int(rt.getHandleByAnim(base_obj)) if base_obj is not None else handle
         is_instanced = False
@@ -405,7 +449,12 @@ class MaxSceneExtractor(SceneExtractor):
             if len(instances) > 1:
                 is_instanced = True
 
-        if is_instanced and base_handle in self._baseobj_to_idef:
+        variant_key = (
+            base_handle,
+            mat_id or "",
+            _node_modifier_signature(rt, node),
+        )
+        if is_instanced and variant_key in self._baseobj_to_idef:
             return SceneObject(
                 id=f"obj_{handle}",
                 name=str(node.name),
@@ -414,7 +463,7 @@ class MaxSceneExtractor(SceneExtractor):
                 parent_name=parent_name,
                 transform=tm,
                 material_id=mat_id,
-                instance_def_id=self._baseobj_to_idef[base_handle],
+                instance_def_id=self._baseobj_to_idef[variant_key],
                 visible=not bool(_safe_getattr(node, "isHidden", False)),
                 cast_shadows=bool(_safe_getattr(node, "castShadows", True)),
                 receive_shadows=bool(_safe_getattr(node, "receiveShadows", True)),
@@ -427,7 +476,27 @@ class MaxSceneExtractor(SceneExtractor):
             return None
 
         if is_instanced:
-            idef_id = f"idef_{base_handle}"
+            variant_counts = getattr(self, "_baseobj_variant_counts", None)
+            if variant_counts is None:
+                variant_counts = {}
+                self._baseobj_variant_counts = variant_counts
+            variant_index = variant_counts.get(base_handle, 0) + 1
+            variant_counts[base_handle] = variant_index
+            if variant_index == 1:
+                idef_id = f"idef_{base_handle}"
+            else:
+                idef_id = f"idef_{base_handle}_v{variant_index}"
+                self._issues.append(
+                    ExportIssue(
+                        severity="info",
+                        code="instance_variant_split",
+                        message=(
+                            f"Instanced node '{node.name}' shares baseObject #{base_handle} "
+                            f"but differs in modifier stack or material; created separate block '{idef_id}'."
+                        ),
+                        object_name=str(node.name),
+                    )
+                )
             self._instance_defs[idef_id] = InstanceDef(
                 id=idef_id,
                 name=f"{node.name}_Def",
@@ -436,7 +505,7 @@ class MaxSceneExtractor(SceneExtractor):
                 base_point=(0.0, 0.0, 0.0),
                 description=f"Instanced from 3ds Max node {node.name}",
             )
-            self._baseobj_to_idef[base_handle] = idef_id
+            self._baseobj_to_idef[variant_key] = idef_id
             return SceneObject(
                 id=f"obj_{handle}",
                 name=str(node.name),

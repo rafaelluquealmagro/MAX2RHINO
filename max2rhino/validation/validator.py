@@ -26,16 +26,24 @@ _CHECKED_TEXTURE_TYPES = (
 )
 
 
+def normalize_portable_relpath(path_str: str) -> str:
+    """Normalize Windows/POSIX separators to forward slashes for portable relative paths."""
+    return path_str.replace("\\", "/") if path_str else ""
+
+
 def _is_absolute_any_os(path_str: str) -> bool:
     if not path_str:
         return False
     if os.path.isabs(path_str):
         return True
-    # Windows drive letter like D:\... or C:/...
-    if len(path_str) >= 3 and path_str[1] == ":" and path_str[2] in ("\\", "/"):
+    # POSIX absolute paths (/...) and slash-style UNC paths (//server/share)
+    if path_str.startswith("/"):
         return True
-    # UNC path \\server\share
-    if path_str.startswith("\\\\"):
+    # Windows rooted paths (\...) and UNC paths (\\server\share)
+    if path_str.startswith("\\"):
+        return True
+    # Windows drive-letter paths: C:\..., C:/..., or drive-relative C:rel
+    if len(path_str) >= 2 and path_str[0].isascii() and path_str[0].isalpha() and path_str[1] == ":":
         return True
     return False
 
@@ -115,23 +123,34 @@ def validate_3dm_bundle(
             if not fname and not rel and not full:
                 continue
 
-            if _is_absolute_any_os(fname) or _is_absolute_any_os(full):
-                absolute_texture_paths.append(f"{mat.Name}/{tt}: file={fname!r}, full={full!r}")
+            if _is_absolute_any_os(fname) or _is_absolute_any_os(rel) or _is_absolute_any_os(full):
+                absolute_texture_paths.append(
+                    f"{mat.Name}/{tt}: file={fname!r}, rel={rel!r}, full={full!r}"
+                )
 
             ref_to_check = rel or fname
-            resolved = bundle_dir / ref_to_check.replace("\\", "/")
-            exists = resolved.is_file()
-            if not exists:
-                missing_bundle_textures.append(f"{mat.Name}/{tt}: {ref_to_check}")
+            normalized_rel = normalize_portable_relpath(ref_to_check)
+            if _is_absolute_any_os(ref_to_check):
+                # Skip filesystem probes (is_file/stat) on rejected absolute, drive, or UNC paths
+                # to avoid network lookups and false exists_in_bundle=True reports.
+                exists = False
+                size_bytes = 0
+            else:
+                resolved = bundle_dir / normalized_rel
+                exists = resolved.is_file()
+                size_bytes = resolved.stat().st_size if exists else 0
+                if not exists:
+                    missing_bundle_textures.append(f"{mat.Name}/{tt}: {ref_to_check}")
             checked_textures.append(
                 {
                     "material": mat.Name,
                     "slot": str(tt),
                     "file_name": fname,
                     "relative_path": rel,
+                    "normalized_relative_path": normalized_rel,
                     "full_path": full,
                     "exists_in_bundle": exists,
-                    "size_bytes": resolved.stat().st_size if exists else 0,
+                    "size_bytes": size_bytes,
                 }
             )
 

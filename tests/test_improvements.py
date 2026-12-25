@@ -28,6 +28,7 @@ from max2rhino.extraction.polygon_utils import (
 from max2rhino.pipeline import ExportPipeline
 from max2rhino.textures.glossiness import invert_glossiness_to_roughness
 from max2rhino.textures.manager import TextureManager, detect_udim_pattern
+from max2rhino.validation.validator import normalize_portable_relpath
 
 
 def _make_solid_png(path: Path, size: tuple[int, int] = (16, 16), value: int | tuple[int, int, int] = 200) -> Path:
@@ -201,8 +202,8 @@ def test_glossiness_inversion_only_targets_native_scene(tmp_path: Path) -> None:
 
     native_tex = native_doc.Materials[0].GetTexture(r3d.TextureType.PBR_Roughness)
     vray_tex = vray_doc.Materials[0].GetTexture(r3d.TextureType.PBR_Roughness)
-    assert native_tex is not None and native_tex.FileName == "Textures/oak_gloss_roughness.png"
-    assert vray_tex is not None and vray_tex.FileName == "Textures/oak_gloss.png"
+    assert native_tex is not None and normalize_portable_relpath(native_tex.FileName) == "Textures/oak_gloss_roughness.png"
+    assert vray_tex is not None and normalize_portable_relpath(vray_tex.FileName) == "Textures/oak_gloss.png"
 
     vrmat_text = (export_dir / "Room.vrmat").read_text(encoding="utf-8")
     assert "Textures/oak_gloss.png" in vrmat_text
@@ -442,8 +443,8 @@ def test_normal_flip_green_targets_only_native_scene(tmp_path: Path) -> None:
     assert native_doc is not None and vray_doc is not None
     ntex = native_doc.Materials[0].GetTexture(r3d.TextureType.Bump)
     vtex = vray_doc.Materials[0].GetTexture(r3d.TextureType.Bump)
-    assert ntex is not None and ntex.FileName == "Textures/brick_nrm_opengl.png"
-    assert vtex is not None and vtex.FileName == "Textures/brick_nrm.png"
+    assert ntex is not None and normalize_portable_relpath(ntex.FileName) == "Textures/brick_nrm_opengl.png"
+    assert vtex is not None and normalize_portable_relpath(vtex.FileName) == "Textures/brick_nrm.png"
 
 
 def test_cooperative_cancel_and_portable_zip_bundle(tmp_path: Path) -> None:

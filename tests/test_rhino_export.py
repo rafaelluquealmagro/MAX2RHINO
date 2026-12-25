@@ -10,6 +10,7 @@ import rhino3dm as r3d
 
 from max2rhino.core.schema import ExportOptions
 from max2rhino.pipeline import ExportPipeline
+from max2rhino.validation.validator import normalize_portable_relpath
 from tests.synthetic_scene import build_comprehensive_scene, build_minimal_1000mm_scene
 
 
@@ -74,8 +75,8 @@ def test_minimal_1000mm_scene_roundtrip(tmp_path: Path) -> None:
 
     wood_mat = mats["VRay_WoodBitmap"]
     tex = wood_mat.GetTexture(r3d.TextureType.Bitmap)
-    assert tex.FileName == "Textures/albedo.png"
-    assert tex.FileReference.RelativePath == "Textures/albedo.png"
+    assert normalize_portable_relpath(tex.FileName) == "Textures/albedo.png"
+    assert normalize_portable_relpath(tex.FileReference.RelativePath) == "Textures/albedo.png"
     assert tex.Repeat.X == pytest.approx(2.0)
 
     # Camera exported as NamedView
@@ -137,6 +138,6 @@ def test_comprehensive_multimat_proxy_lights_and_diagnostics(tmp_path: Path) -> 
     # Verify Metal material kept indirect normal + roughness + deduplicated albedo textures
     mats = {m.Name: m for m in doc.Materials}
     metal = mats["VRay_BrushedMetal"]
-    assert metal.GetTexture(r3d.TextureType.Bitmap).FileName == "Textures/albedo.png"
-    assert metal.GetTexture(r3d.TextureType.Bump).FileName == "Textures/panel_normal.png"
-    assert metal.GetTexture(r3d.TextureType.PBR_Roughness).FileName == "Textures/panel_roughness.png"
+    assert normalize_portable_relpath(metal.GetTexture(r3d.TextureType.Bitmap).FileName) == "Textures/albedo.png"
+    assert normalize_portable_relpath(metal.GetTexture(r3d.TextureType.Bump).FileName) == "Textures/panel_normal.png"
+    assert normalize_portable_relpath(metal.GetTexture(r3d.TextureType.PBR_Roughness).FileName) == "Textures/panel_roughness.png"
